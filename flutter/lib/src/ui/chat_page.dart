@@ -103,6 +103,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   // demand. Populated when a session opens; the messages themselves are not
   // loaded until the visitor taps the toggle bar or scrolls to the top.
   List<String> _historyConversationIds = const [];
+  ConversationSatisfaction? _satisfaction;
   bool _historyLoading = false;
 
   @override
@@ -180,6 +181,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
           conversations,
           conversationId,
         );
+        _satisfaction = conversations.where((c) => c.uuid == conversationId).firstOrNull?.satisfaction;
       } catch (_) {
         // History discovery is best-effort; the active thread and sending still
         // work without it.
@@ -310,6 +312,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         _mergeMessages([message]);
       case ConversationUpdated(:final conversation):
         setState(() {
+          _satisfaction = conversation.satisfaction;
           if (conversation.status == 'closed') {
             _conversationClosed = true;
             _hasSession = false;
@@ -517,6 +520,11 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
                   Expanded(
                     child: _buildMessageList(colorScheme),
                   ),
+                  if (_satisfaction != null)
+                    _SatisfactionCard(
+                      satisfaction: _satisfaction!,
+                      onTap: _openSatisfaction,
+                    ),
                   _Composer(
                     controller: _input,
                     enabled: !_conversationClosed && !_sessionBlocked,
@@ -591,6 +599,15 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     return id != null && id.isNotEmpty;
   }
 
+
+  Future<void> _openSatisfaction() async {
+    final id = _client.currentConversationId;
+    final sat = _satisfaction;
+    if (id == null || sat == null) return;
+    final result = await showModalBottomSheet<ConversationSatisfaction>(context: context, isScrollControlled: true, builder: (_) => _SatisfactionSheet(client: _client, conversationId: id, satisfaction: sat));
+    if (mounted && result != null) setState(() => _satisfaction = result);
+  }
+
   // _welcomeMessage builds the synthetic greeting bubble. Its createdAt is
   // anchored one second before the forming chat's earliest message so it lands
   // after any closed-conversation history and above the visitor's first message;
@@ -623,6 +640,180 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     if (earliest < 0) return now;
     final anchored = earliest - 1;
     return anchored < now ? anchored : now;
+  }
+}
+
+class _SatisfactionCard extends StatelessWidget {
+  const _SatisfactionCard({required this.satisfaction, required this.onTap});
+  final ConversationSatisfaction satisfaction; final VoidCallback onTap;
+  @override Widget build(BuildContext context) { final active = satisfaction.status == 'pending' || satisfaction.status == 'skipped'; final title = satisfaction.status == 'evaluated' ? 'Thank you for your feedback' : satisfaction.status == 'expired' ? 'Feedback expired' : 'Rate this conversation'; return Card(child: ListTile(title: Text(title), onTap: active ? onTap : null)); }
+}
+class _SatisfactionSheet extends StatefulWidget { const _SatisfactionSheet({required this.client, required this.conversationId, required this.satisfaction}); final HermesLiveChat client; final String conversationId; final ConversationSatisfaction satisfaction; @override State<_SatisfactionSheet> createState() => _SatisfactionSheetState(); }
+class _SatisfactionSheetState extends State<_SatisfactionSheet> {
+  bool? solved;
+  int? rating;
+  final remark = TextEditingController();
+  bool submitting = false;
+  String? error;
+
+  @override
+  void dispose() {
+    remark.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final config = widget.satisfaction.formConfig;
+    final solvedItem = config?.solvedItem;
+    final ratingItem = config?.ratingItem;
+    final remarkItem = config?.remarkItem;
+    if (solvedItem?['enabled'] == true && solvedItem?['required'] == true && solved == null) {
+      setState(() => error = 'Please select whether your issue was solved');
+      return;
+    }
+    if (ratingItem?['enabled'] == true && ratingItem?['required'] == true && rating == null) {
+      setState(() => error = 'Please select a rating');
+      return;
+    }
+    final text = remark.text.trim();
+    if (remarkItem?['enabled'] == true && remarkItem?['required'] == true && text.isEmpty) {
+      setState(() => error = 'Please enter your feedback');
+      return;
+    }
+    final requiredLevels = (remarkItem?['required_rating_levels'] as List?)?.map((value) => value is num ? value.toInt() : int.tryParse('$value')).whereType<int>().toList() ?? const <int>[];
+    if (remarkItem?['enabled'] == true &&
+        remarkItem?['required'] != true &&
+        ratingItem?['enabled'] == true &&
+        remarkItem?['require_on_low_rating'] == true &&
+        rating != null &&
+        requiredLevels.contains(rating) &&
+        text.isEmpty) {
+      setState(() => error = 'Please tell us why you chose this rating');
+      return;
+    }
+    setState(() {
+      submitting = true;
+      error = null;
+    });
+    try {
+      final result = await widget.client.submitSatisfaction(
+        conversationId: widget.conversationId,
+        solved: solved,
+        rating: rating,
+        remark: text.isEmpty ? null : text,
+      );
+      if (!mounted) return;
+      Navigator.pop(context, result);
+    } on HermesLiveChatException catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        submitting = false;
+        error = exception.message ?? 'Submission failed';
+      });
+    }
+  }
+
+  Future<void> _skip() async {
+    setState(() {
+      submitting = true;
+      error = null;
+    });
+    try {
+      final result = await widget.client.skipSatisfaction(conversationId: widget.conversationId);
+      if (!mounted) return;
+      Navigator.pop(context, result);
+    } on HermesLiveChatException catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        submitting = false;
+        error = exception.message ?? 'Could not skip evaluation';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final config = widget.satisfaction.formConfig;
+    final solvedItem = config?.solvedItem;
+    final ratingItem = config?.ratingItem;
+    final remarkItem = config?.remarkItem;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final ratingLabels = (ratingItem?['labels'] as Map?)?.map((key, value) => MapEntry('$key', '$value')) ?? const <String, String>{};
+    return Padding(
+      padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(config?.modalTitle ?? 'Rate this conversation', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 16),
+            if (solvedItem?['enabled'] == true) ...[
+              Text('${solvedItem?['prompt'] ?? ''}', style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 8),
+              Row(children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: Text('${solvedItem?['solved_label'] ?? 'Solved'}'),
+                    selected: solved == true,
+                    onSelected: (_) => setState(() => solved = solved == true ? null : true),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: Text('${solvedItem?['unsolved_label'] ?? 'Not solved'}'),
+                    selected: solved == false,
+                    onSelected: (_) => setState(() => solved = solved == false ? null : false),
+                  ),
+                ),
+              ],
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (ratingItem?['enabled'] == true) ...[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  for (var star = 1; star <= 5; star++)
+                    IconButton(
+                      icon: Icon(star <= (rating ?? 0) ? Icons.star : Icons.star_border),
+                      onPressed: () => setState(() => rating = rating == star ? null : star), 
+                    ),
+                ],
+              ),
+              Text(
+                rating == null ? 'Tap a star to rate' : (ratingLabels['$rating'] ?? '$rating stars'),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (remarkItem?['enabled'] == true)
+              TextField(
+                controller: remark,
+                maxLength: 500,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  hintText: '${remarkItem?['placeholder'] ?? 'Share your feedback'}',
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            if (error != null) ...[
+              Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              const SizedBox(height: 8),
+            ],
+            FilledButton(
+              onPressed: submitting ? null : _submit,
+              child: Text(submitting ? 'Submitting…' : (config?.submitButtonText ?? 'Submit')),
+            ),
+            TextButton(
+              onPressed: submitting ? null : _skip,
+              child: const Text('Not now'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

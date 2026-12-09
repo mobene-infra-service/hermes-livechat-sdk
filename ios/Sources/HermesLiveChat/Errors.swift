@@ -8,7 +8,8 @@ public enum HermesLiveChatError: Error {
     case tokenExpired
     case invalidVisitorId
     case conversationForbidden
-    case conversationClosed
+    case satisfactionExpired
+    case satisfactionAlreadyEvaluated
     case messageRateLimited
     case contentInvalid
     case attachmentTooLarge
@@ -38,7 +39,8 @@ internal func mapBackendError(status: Int, code: String?) -> HermesLiveChatError
     case "70004", "LC_INVALID_VISITOR_ID": return .invalidVisitorId
     case "70024", "LC_CONV_FORBIDDEN": return .conversationForbidden
     case "70025", "LC_CONV_CLOSED": return .conversationClosed
-    case "LC_MESSAGE_RATE_LIMITED": return .messageRateLimited
+    case "LC_SATISFACTION_EXPIRED", "70040": return .satisfactionExpired
+    case "LC_SATISFACTION_ALREADY_EVALUATED", "70041": return .satisfactionAlreadyEvaluated
     case "LC_CONTENT_INVALID": return .contentInvalid
     case "70030", "LC_ATTACHMENT_TOO_LARGE": return .attachmentTooLarge
     case "70031", "LC_ATTACHMENT_TYPE_INVALID", "LC_ATTACHMENT_TYPE_NOT_ALLOWED": return .attachmentTypeInvalid

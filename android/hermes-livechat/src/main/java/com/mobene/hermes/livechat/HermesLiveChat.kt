@@ -206,6 +206,16 @@ object HermesLiveChat {
     // pull in as history on demand.
     suspend fun conversations(): List<Conversation> = requireApi().conversations(validToken())
 
+    suspend fun submitSatisfaction(conversationId: String, submission: SatisfactionSubmission): ConversationSatisfaction? {
+        val json = requireApi().submitSatisfaction(validToken(), conversationId, submission)
+        return json.optJSONObject("satisfaction")?.let(ConversationSatisfaction::fromJson)
+    }
+
+    suspend fun skipSatisfaction(conversationId: String): ConversationSatisfaction? {
+        val json = requireApi().skipSatisfaction(validToken(), conversationId)
+        return json.optJSONObject("satisfaction")?.let(ConversationSatisfaction::fromJson)
+    }
+
     // conversationMessages fetches a conversation's messages WITHOUT marking it as
     // the current conversation — unlike history(), which remembers it. Loading a
     // closed conversation as history must not move the active-conversation pointer.

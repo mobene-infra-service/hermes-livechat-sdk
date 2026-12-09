@@ -290,6 +290,16 @@ class Session {
     return [...messages]..sort(_compareMessages);
   }
 
+  Future<ConversationSatisfaction> submitSatisfaction({required String conversationId, bool? solved, int? rating, String? remark}) async {
+    final result = await api.submitSatisfaction(visitorToken: await _validToken(), conversationId: conversationId, solved: solved, rating: rating, remark: remark);
+    return result;
+  }
+
+  Future<ConversationSatisfaction> skipSatisfaction({required String conversationId}) async {
+    return api.skipSatisfaction(visitorToken: await _validToken(), conversationId: conversationId);
+  }
+
+
   Future<void> ensureConnected() async {
     final stored = _stored;
     if (stored == null) return;

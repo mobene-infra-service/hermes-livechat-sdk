@@ -21,7 +21,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -30,13 +29,17 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.app.Dialog
+import android.view.inputmethod.InputMethodManager
 import com.mobene.hermes.livechat.Conversation
+import com.mobene.hermes.livechat.ConversationSatisfaction
 import com.mobene.hermes.livechat.HermesLiveChat
 import com.mobene.hermes.livechat.HermesLiveChatError
 import com.mobene.hermes.livechat.HermesLiveChatException
 import com.mobene.hermes.livechat.HermesLiveChatEvent
 import com.mobene.hermes.livechat.LiveChatConnectionState
 import com.mobene.hermes.livechat.Message
+import com.mobene.hermes.livechat.SatisfactionSubmission
 import com.mobene.hermes.livechat.VisitorIdentity
 import com.mobene.hermes.livechat.internal.MessageContentType
 import com.mobene.hermes.livechat.internal.MessageDisplayRules
@@ -99,6 +102,9 @@ class HermesLiveChatActivity : Activity() {
     private var historyToggle: TextView? = null
     private var historyPullStartY: Float? = null
     private var historyPullTriggered = false
+    private val satisfactionCards = mutableMapOf<String, View>()
+    private val satisfactionAutoShown = mutableSetOf<String>()
+    private var satisfactionDialog: Dialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -409,12 +415,47 @@ class HermesLiveChatActivity : Activity() {
                     is HermesLiveChatEvent.MessageReceived -> addMessage(event.message)
                     is HermesLiveChatEvent.ConversationUpdated -> {
                         if (event.conversation.status == "closed") started = false
+                        event.conversation.satisfaction?.let { renderSatisfaction(event.conversation, it, true) }
                     }
                     is HermesLiveChatEvent.MessageRead -> Unit
                     is HermesLiveChatEvent.Error -> handleSessionError(event.error)
                 }
             }
         }
+    }
+
+    private fun renderSatisfaction(conversation: Conversation, sat: ConversationSatisfaction, auto: Boolean) {
+        satisfactionCards[conversation.uuid]?.let(messages::removeView)
+        val expired = sat.status == "expired" || (sat.expiresAt != null && System.currentTimeMillis() / 1000 >= sat.expiresAt)
+        val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xfff1f5f9.toInt()) }
+        val title = TextView(this).apply { textSize = 15f }
+        val action = Button(this)
+        when {
+            expired -> { title.text = "Evaluation expired"; action.visibility = View.GONE }
+            sat.status == "evaluated" -> { title.text = sat.formConfig?.thankYouText?.takeIf { it.isNotBlank() } ?: "Thank you for your feedback!"; action.visibility = View.GONE }
+            sat.status == "pending" || sat.status == "skipped" -> { title.text = "Rate this conversation"; action.text = "Rate now"; action.setOnClickListener { showSatisfactionDialog(conversation, sat) }; if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) card.post { showSatisfactionDialog(conversation, sat) } }
+            else -> return
+        }
+        card.addView(title); card.addView(action); messages.addView(card); satisfactionCards[conversation.uuid] = card
+    }
+
+    private fun showSatisfactionDialog(conversation: Conversation, sat: ConversationSatisfaction) {
+        satisfactionDialog?.dismiss(); val dialog = Dialog(this); satisfactionDialog = dialog
+        val config = sat.formConfig
+        val solvedConfig = config?.solvedItem
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(18)) }
+        var solvedValue: Boolean? = null
+        val solvedLabel = solvedConfig?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved"
+        val solved = Button(this).apply { text = solvedLabel; setOnClickListener { solvedValue = if (solvedValue == true) null else true; text = if (solvedValue == true) solvedLabel else solvedLabel } }
+        val remarkConfig = config?.remarkItem
+        val remark = EditText(this).apply { hint = remarkConfig?.optString("placeholder")?.takeIf { it.isNotBlank() } ?: "Share your feedback"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; maxLines = 4 }
+        val error = TextView(this).apply { setTextColor(Color.RED) }
+        val submit = Button(this).apply { text = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: "Submit" }
+        val skip = Button(this).apply { text = "Not now" }
+        box.addView(TextView(this).apply { text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "How was your experience?"; textSize = 18f }); box.addView(solved); box.addView(remark); box.addView(error); box.addView(submit); box.addView(skip)
+        submit.setOnClickListener { if (solvedValue == null) { error.text = "Please select whether your issue was solved"; return@setOnClickListener }; submit.isEnabled = false; scope.launch { runCatching { HermesLiveChat.submitSatisfaction(conversation.uuid, SatisfactionSubmission(solvedValue, null, remark.text.toString())) }.onSuccess { dialog.dismiss() }.onFailure { submit.isEnabled = true; error.text = it.message ?: "Submission failed" } } }
+        skip.setOnClickListener { scope.launch { runCatching { HermesLiveChat.skipSatisfaction(conversation.uuid) }; dialog.dismiss() } }
+        dialog.setContentView(ScrollView(this).apply { addView(box) }); dialog.show(); dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
     private fun loadWelcome() {

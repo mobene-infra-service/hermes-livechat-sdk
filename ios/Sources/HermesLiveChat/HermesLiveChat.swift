@@ -12,6 +12,7 @@ public final class HermesLiveChat {
     private var realtimeToken: String?
     private var realtimeState: LiveChatConnectionState = .idle
     private var seen = Set<String>()
+    private var knownConversations: [String: Conversation] = [:]
     private let store = SessionStore()
     private var continuations: [UUID: AsyncStream<HermesLiveChatEvent>.Continuation] = [:]
 
@@ -31,6 +32,7 @@ public final class HermesLiveChat {
         self.stored = nil
         self.currentConversationId = nil
         self.seen.removeAll()
+        self.knownConversations.removeAll()
     }
 
     public func events() -> AsyncStream<HermesLiveChatEvent> {
@@ -215,7 +217,28 @@ public final class HermesLiveChat {
     // newest first. Used by the UI to discover closed-conversation ids it can
     // pull in as history on demand.
     public func conversations() async throws -> [Conversation] {
-        try await requireApi().listConversations(token: try await validToken())
+        let values = try await requireApi().listConversations(token: try await validToken())
+        values.forEach {
+            knownConversations[$0.uuid] = $0
+            emit(.conversationUpdated($0))
+        }
+        return values
+    }
+
+    /// Submits the visitor's satisfaction form for a closed conversation.
+    @discardableResult
+    public func submitSatisfaction(conversationId: String, solved: Bool? = nil, rating: Int? = nil, remark: String? = nil) async throws -> ConversationSatisfaction {
+        let value = try await requireApi().submitSatisfaction(token: try await validToken(), conversationId: conversationId, solved: solved, rating: rating, remark: remark)
+        emit(.conversationUpdated(updatedConversation(conversationId, satisfaction: value)))
+        return value
+    }
+
+    /// Skips the satisfaction form without losing the ability to submit it later.
+    @discardableResult
+    public func skipSatisfaction(conversationId: String) async throws -> ConversationSatisfaction {
+        let value = try await requireApi().skipSatisfaction(token: try await validToken(), conversationId: conversationId)
+        emit(.conversationUpdated(updatedConversation(conversationId, satisfaction: value)))
+        return value
     }
 
     // conversationMessages fetches a conversation's messages WITHOUT marking it as
@@ -254,6 +277,7 @@ public final class HermesLiveChat {
 
     private func handleSendResult(_ result: SendMessageResult) -> SendMessageResult {
         if let conversation = result.conversation {
+            knownConversations[conversation.uuid] = conversation
             rememberConversation(conversation.uuid)
         }
         for message in result.messages {
@@ -287,6 +311,7 @@ public final class HermesLiveChat {
         stored = nil
         currentConversationId = nil
         seen.removeAll()
+        knownConversations.removeAll()
     }
 
     private func handlePublication(_ json: [String: Any]) {
@@ -377,6 +402,7 @@ public final class HermesLiveChat {
 
     private func refreshCurrentConversation(token: String) async {
         guard let conversations = try? await requireApi().listConversations(token: token) else { return }
+        conversations.forEach { emit(.conversationUpdated($0)) }
         if let active = conversations.first(where: { $0.status != "closed" }) {
             rememberConversation(active.uuid)
         }
@@ -451,11 +477,25 @@ public final class HermesLiveChat {
     }
 
     private func rememberPublicationConversation(_ conversation: Conversation) {
+        knownConversations[conversation.uuid] = conversation
         if conversation.status == "closed" {
             forgetCurrentConversation(conversation.uuid)
             return
         }
         rememberConversation(conversation.uuid)
+    }
+
+    private func updatedConversation(_ conversationId: String, satisfaction: ConversationSatisfaction) -> Conversation {
+        let existing = knownConversations[conversationId]
+        let updated = Conversation(
+            uuid: conversationId,
+            status: existing?.status ?? "closed",
+            channelType: existing?.channelType ?? "app",
+            channelId: existing?.channelId ?? config?.appKey ?? "",
+            satisfaction: satisfaction
+        )
+        knownConversations[conversationId] = updated
+        return updated
     }
 
     private func rememberConversation(_ id: String) {

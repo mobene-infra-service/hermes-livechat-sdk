@@ -87,6 +87,30 @@ internal final class ApiClient {
         return (json["items"] as? [[String: Any]] ?? []).map(Conversation.from)
     }
 
+    func submitSatisfaction(token: String, conversationId: String, solved: Bool?, rating: Int?, remark: String?) async throws -> ConversationSatisfaction {
+        let body: [String: Any] = [
+            "solved": solved.map { $0 as Any } ?? NSNull(),
+            "rating": rating.map { $0 as Any } ?? NSNull(),
+            "remark": remark.map { $0 as Any } ?? NSNull(),
+        ]
+        return try await satisfaction(from: try await post(path: "/api/livechat/v1/conversations/\(conversationId.urlEncoded)/satisfaction", body: body, token: token))
+    }
+
+    func skipSatisfaction(token: String, conversationId: String) async throws -> ConversationSatisfaction {
+        return try await satisfaction(from: try await post(path: "/api/livechat/v1/conversations/\(conversationId.urlEncoded)/satisfaction/skip", body: nil, token: token))
+    }
+
+    private func satisfaction(from json: [String: Any]) throws -> ConversationSatisfaction {
+        if let value = json["satisfaction"] as? [String: Any] { return ConversationSatisfaction.from(value) }
+        if let value = json["data"] as? [String: Any], let satisfaction = value["satisfaction"] as? [String: Any] { return ConversationSatisfaction.from(satisfaction) }
+        // The API's response data is itself a SatisfactionDTO in the normal
+        // envelope; tolerate an absent envelope for older gateways.
+        guard json["status"] != nil else {
+            throw HermesLiveChatException(error: .badRequest, code: nil, message: "invalid satisfaction response", status: nil)
+        }
+        return ConversationSatisfaction.from(json)
+    }
+
     func presign(token: String, filename: String, mimeType: String, size: Int) async throws -> [String: Any] {
         try await post(
             path: "/api/livechat/v1/attachments/presign",

@@ -155,6 +155,16 @@ class ApiClient {
         .toList(growable: false);
   }
 
+  Future<ConversationSatisfaction> submitSatisfaction({required String visitorToken, required String conversationId, bool? solved, int? rating, String? remark}) async {
+    final json = await _post('/api/livechat/v1/conversations/${Uri.encodeComponent(conversationId)}/satisfaction', bearerToken: visitorToken, body: {if (solved != null) 'solved': solved, if (rating != null) 'rating': rating, if (remark != null) 'remark': remark});
+    return ConversationSatisfaction.fromJson(json);
+  }
+
+  Future<ConversationSatisfaction> skipSatisfaction({required String visitorToken, required String conversationId}) async {
+    final json = await _post('/api/livechat/v1/conversations/${Uri.encodeComponent(conversationId)}/satisfaction/skip', bearerToken: visitorToken);
+    return ConversationSatisfaction.fromJson(json);
+  }
+
   Future<Map<String, Object?>> presignAttachment({
     required String visitorToken,
     required String filename,

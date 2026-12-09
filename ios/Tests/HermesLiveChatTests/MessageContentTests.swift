@@ -73,3 +73,37 @@ final class ConnectionStatusTests: XCTestCase {
         XCTAssertEqual(ConnectionStatusPresenter.label(for: .disconnected), "连接已断开")
     }
 }
+
+final class SatisfactionModelTests: XCTestCase {
+    func testConversationKeepsSatisfactionOptionalForLegacyPayloads() {
+        let legacy = Conversation.from(["uuid": "c1", "status": "closed", "channel_type": "app", "channel_id": "a1"])
+        XCTAssertNil(legacy.satisfaction)
+    }
+
+    func testConversationParsesLocalizedFormAndNullValuesSafely() {
+        let conversation = Conversation.from([
+            "uuid": "c1", "status": "closed", "channel_type": "app", "channel_id": "a1",
+            "satisfaction": [
+                "status": "pending", "expires_at": 4_000_000_000,
+                "solved": NSNull(), "form_config": [
+                    "modal_title": "请评价本次服务", "submit_button_text": "提交",
+                    "solved_item": ["enabled": true, "prompt": "问题解决了吗？", "solved_label": "已解决", "unsolved_label": "未解决", "required": true]
+                ]
+            ]
+        ])
+        XCTAssertEqual(conversation.satisfaction?.status, "pending")
+        XCTAssertNil(conversation.satisfaction?.solved)
+        XCTAssertEqual(conversation.satisfaction?.formConfig?.modalTitle, "请评价本次服务")
+        XCTAssertEqual(conversation.satisfaction?.formConfig?.solvedItem?.solvedLabel, "已解决")
+    }
+
+    func testPublicFallbackCopyIsEnglishButServerTextCanBeChinese() {
+        let fallback = SatisfactionFormConfig()
+        XCTAssertEqual(fallback.modalTitle, "Rate this conversation")
+        XCTAssertEqual(fallback.submitButtonText, "Submit")
+        XCTAssertEqual(fallback.thankYouText, "Thank you for your feedback!")
+        let localized = SatisfactionFormConfig(modalTitle: "请对本次服务进行评价", submitButtonText: "提交")
+        XCTAssertEqual(localized.modalTitle, "请对本次服务进行评价")
+        XCTAssertEqual(localized.submitButtonText, "提交")
+    }
+}

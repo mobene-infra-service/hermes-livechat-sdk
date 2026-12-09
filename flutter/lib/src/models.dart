@@ -14,6 +14,7 @@ class Conversation {
     this.unreadCountVisitor = 0,
     this.createdAt,
     this.closedBy,
+    this.satisfaction,
   });
 
   final String uuid;
@@ -27,8 +28,10 @@ class Conversation {
   final int unreadCountVisitor;
   final int? createdAt;
   final String? closedBy;
+  final ConversationSatisfaction? satisfaction;
 
   factory Conversation.fromJson(Map<String, Object?> json) {
+    final raw = json['satisfaction'];
     return Conversation(
       uuid: json['uuid'] as String,
       status: json['status'] as String,
@@ -41,9 +44,48 @@ class Conversation {
       unreadCountVisitor: _asInt(json['unread_count_visitor']) ?? 0,
       createdAt: _asInt(json['created_at']),
       closedBy: json['closed_by'] as String?,
+      satisfaction: raw is Map ? ConversationSatisfaction.fromJson(Map<String,Object?>.from(raw)) : null,
     );
   }
 }
+
+class SatisfactionFormConfig {
+  const SatisfactionFormConfig({this.modalTitle, this.solvedItem, this.ratingItem, this.remarkItem, this.submitButtonText, this.thankYouText});
+  final String? modalTitle;
+  final Map<String, Object?>? solvedItem;
+  final Map<String, Object?>? ratingItem;
+  final Map<String, Object?>? remarkItem;
+  final String? submitButtonText;
+  final String? thankYouText;
+  factory SatisfactionFormConfig.fromJson(Map<String,Object?> json) => SatisfactionFormConfig(
+    modalTitle: json['modal_title'] as String?,
+    solvedItem: _asMap(json['solved_item']), ratingItem: _asMap(json['rating_item']), remarkItem: _asMap(json['remark_item']),
+    submitButtonText: json['submit_button_text'] as String?, thankYouText: json['thank_you_text'] as String?,
+  );
+}
+
+class ConversationSatisfaction {
+  const ConversationSatisfaction({required this.status, this.invitedAt, this.expiresAt, this.evaluatedAt, this.solved, this.rating, this.ratingLabel, this.remark, this.formConfig});
+  final String status;
+  final int? invitedAt;
+  final int? expiresAt;
+  final int? evaluatedAt;
+  final bool? solved;
+  final int? rating;
+  final String? ratingLabel;
+  final String? remark;
+  final SatisfactionFormConfig? formConfig;
+  factory ConversationSatisfaction.fromJson(Map<String,Object?> json) {
+    final form = json['form_config'];
+    final status = json['status'];
+    final solved = json['solved'];
+    final label = json['rating_label'];
+    final remark = json['remark'];
+    return ConversationSatisfaction(status: status is String ? status : 'not_invited', invitedAt: _asInt(json['invited_at']), expiresAt: _asInt(json['expires_at']), evaluatedAt: _asInt(json['evaluated_at']), solved: solved is bool ? solved : null, rating: _asInt(json['rating']), ratingLabel: label is String ? label : null, remark: remark is String ? remark : null, formConfig: form is Map ? SatisfactionFormConfig.fromJson(Map<String,Object?>.from(form)) : null);
+  }
+}
+
+Map<String,Object?>? _asMap(Object? value) => value is Map ? Map<String,Object?>.from(value) : null;
 
 class Message {
   const Message({

@@ -108,6 +108,10 @@ class HermesLiveChat {
         limit: limit,
       );
 
+  Future<ConversationSatisfaction> submitSatisfaction({required String conversationId, bool? solved, int? rating, String? remark}) => _require().submitSatisfaction(conversationId: conversationId, solved: solved, rating: rating, remark: remark);
+
+  Future<ConversationSatisfaction> skipSatisfaction({required String conversationId}) => _require().skipSatisfaction(conversationId: conversationId);
+
   Future<void> disconnect() => _require().disconnect();
 
   Future<void> destroy() async {

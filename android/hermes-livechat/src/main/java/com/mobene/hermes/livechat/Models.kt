@@ -73,6 +73,7 @@ data class Conversation(
     val unreadCountVisitor: Int,
     val createdAt: Long?,
     val closedBy: String?,
+    val satisfaction: ConversationSatisfaction? = null,
 ) {
     companion object {
         fun fromJson(json: JSONObject): Conversation = Conversation(
@@ -87,9 +88,53 @@ data class Conversation(
             unreadCountVisitor = json.optInt("unread_count_visitor", 0),
             createdAt = json.optLongOrNull("created_at"),
             closedBy = json.optStringOrNull("closed_by"),
+            satisfaction = json.optJSONObject("satisfaction")?.let(ConversationSatisfaction::fromJson),
         )
     }
 }
+
+data class SatisfactionFormConfig(
+    val modalTitle: String? = null,
+    val solvedItem: JSONObject? = null,
+    val ratingItem: JSONObject? = null,
+    val remarkItem: JSONObject? = null,
+    val submitButtonText: String? = null,
+    val thankYouText: String? = null,
+) {
+    companion object {
+        fun fromJson(json: JSONObject) = SatisfactionFormConfig(
+            json.optStringOrNull("modal_title"), json.optJSONObject("solved_item"),
+            json.optJSONObject("rating_item"), json.optJSONObject("remark_item"),
+            json.optStringOrNull("submit_button_text"), json.optStringOrNull("thank_you_text"),
+        )
+    }
+}
+
+data class ConversationSatisfaction(
+    val status: String,
+    val invitedAt: Long? = null,
+    val expiresAt: Long? = null,
+    val evaluatedAt: Long? = null,
+    val solved: Boolean? = null,
+    val rating: Int? = null,
+    val ratingLabel: String? = null,
+    val remark: String? = null,
+    val formConfig: SatisfactionFormConfig? = null,
+) {
+    companion object {
+        fun fromJson(json: JSONObject) = ConversationSatisfaction(
+            status = json.optString("status", "not_invited"),
+            invitedAt = json.optLongOrNull("invited_at"), expiresAt = json.optLongOrNull("expires_at"),
+            evaluatedAt = json.optLongOrNull("evaluated_at"),
+            solved = if (json.has("solved") && !json.isNull("solved")) json.optBoolean("solved") else null,
+            rating = if (json.has("rating") && !json.isNull("rating")) json.optInt("rating") else null,
+            ratingLabel = json.optStringOrNull("rating_label"), remark = json.optStringOrNull("remark"),
+            formConfig = json.optJSONObject("form_config")?.let(SatisfactionFormConfig::fromJson),
+        )
+    }
+}
+
+data class SatisfactionSubmission(val solved: Boolean? = null, val rating: Int? = null, val remark: String? = null)
 
 data class Message(
     val uuid: String,

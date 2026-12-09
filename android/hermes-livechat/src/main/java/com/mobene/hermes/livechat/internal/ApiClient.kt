@@ -6,6 +6,7 @@ import com.mobene.hermes.livechat.HermesLiveChatError
 import com.mobene.hermes.livechat.HermesLiveChatException
 import com.mobene.hermes.livechat.Message
 import com.mobene.hermes.livechat.SendMessageResult
+import com.mobene.hermes.livechat.SatisfactionSubmission
 import com.mobene.hermes.livechat.VisitorIdentity
 import com.mobene.hermes.livechat.normalizedBaseUrl
 import java.util.concurrent.TimeUnit
@@ -105,6 +106,15 @@ internal class ApiClient(private val config: HermesLiveChatConfig) {
         val items = json.optJSONArray("items") ?: JSONArray()
         return (0 until items.length()).map { Conversation.fromJson(items.getJSONObject(it)) }
     }
+
+    suspend fun submitSatisfaction(token: String, conversationId: String, submission: SatisfactionSubmission): JSONObject = post(
+        "/api/livechat/v1/conversations/${urlEncode(conversationId)}/satisfaction",
+        JSONObject().apply { putOpt("solved", submission.solved); putOpt("rating", submission.rating); putOpt("remark", submission.remark) }, token,
+    )
+
+    suspend fun skipSatisfaction(token: String, conversationId: String): JSONObject = post(
+        "/api/livechat/v1/conversations/${urlEncode(conversationId)}/satisfaction/skip", null, token,
+    )
 
     suspend fun presign(token: String, filename: String, mimeType: String, size: Int): JSONObject = post(
         "/api/livechat/v1/attachments/presign",

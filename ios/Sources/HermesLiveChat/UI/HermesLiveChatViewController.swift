@@ -60,6 +60,19 @@ public final class HermesLiveChatViewController: UIViewController {
     private var historyConversationIds: [String] = []
     private var historyLoading = false
     private var historyToggle: UIButton?
+    private var satisfactionByConversation: [String: ConversationSatisfaction] = [:]
+    private var satisfactionCards: [String: UIView] = [:]
+    private var closeRows: [String: UIView] = [:]
+    private var satisfactionModal: UIView?
+    private var satisfactionModalBottomConstraint: NSLayoutConstraint?
+    private var satisfactionConversationId: String?
+    private var satisfactionSolved: Bool?
+    private var satisfactionRating: Int?
+    private var satisfactionRemark = ""
+    private var satisfactionErrorLabel: UILabel?
+    private var satisfactionRemarkInput: UITextView?
+    private var satisfactionSubmitting = false
+    private var automaticallyPresentedSatisfaction = Set<String>()
     private var isLoadingInitialState = false {
         didSet { updateComposerState() }
     }
@@ -362,6 +375,11 @@ public final class HermesLiveChatViewController: UIViewController {
                     case .messageReceived(let message, _):
                         addMessage(message)
                     case .conversationUpdated(let conversation):
+                        if let satisfaction = conversation.satisfaction {
+                            satisfactionByConversation[conversation.uuid] = satisfaction
+                            updateSatisfactionCard(for: conversation.uuid)
+                            if conversation.status == "closed" { maybePresentSatisfaction(for: conversation.uuid) }
+                        }
                         if conversation.status == "closed" { started = false }
                     case .error(let error):
                         if let message = Self.userVisibleErrorMessage(error) {
@@ -400,8 +418,11 @@ public final class HermesLiveChatViewController: UIViewController {
             let activeId = HermesLiveChat.shared.currentConversationId
             // Closed conversations are not loaded eagerly: record their ids so
             // the toggle bar knows there is earlier history to pull in on demand.
-            let closedIds = (try? await HermesLiveChat.shared.conversations())
-                .map { Self.closedConversationIds($0, activeId: activeId) } ?? []
+            let listedConversations = (try? await HermesLiveChat.shared.conversations()) ?? []
+            listedConversations.forEach { conversation in
+                if let value = conversation.satisfaction { satisfactionByConversation[conversation.uuid] = value }
+            }
+            let closedIds = Self.closedConversationIds(listedConversations, activeId: activeId)
             if let id = activeId {
                 let messages = try await HermesLiveChat.shared.history(conversationId: id)
                 await MainActor.run { messages.forEach { addMessage($0, allowPendingClaim: false) } }
@@ -735,10 +756,13 @@ public final class HermesLiveChatViewController: UIViewController {
             let row = makeMessageRow(message, mine: message.isMine)
             stack.insertArrangedSubview(row, at: insertAt)
             insertAt += 1
+            if message.contentKind == .close {
+                closeRows[message.conversationId] = row
+                insertSatisfactionCardIfNeeded(for: message.conversationId)
+                insertAt = stack.arrangedSubviews.firstIndex(where: { $0 === row }).map { $0 + 1 } ?? insertAt
+            }
             markMessageReadIfNeeded(message)
         }
-        // Hide the toggle now that history is loaded, then restore the reading
-        // position once layout settles with the new rows measured.
         refreshHistoryToggle()
         view.layoutIfNeeded()
         scroll.contentOffset.y = previousOffset + (scroll.contentSize.height - previousHeight)
@@ -765,10 +789,14 @@ public final class HermesLiveChatViewController: UIViewController {
             requestMessageScrollToBottom()
             return
         }
-        addBubble(message, mine: message.isMine)
+        let row = addBubble(message, mine: message.isMine)
+        if message.contentKind == .close {
+            closeRows[message.conversationId] = row
+            updateSatisfactionCard(for: message.conversationId)
+            maybePresentSatisfaction(for: message.conversationId)
+        }
         markMessageReadIfNeeded(message)
     }
-
     private func claimWelcomePlaceholder(for message: Message) -> Bool {
         guard message.contentKind == .welcome, let placeholder = welcomePlaceholder else { return false }
 
@@ -851,6 +879,56 @@ public final class HermesLiveChatViewController: UIViewController {
         if !uuid.isEmpty { return uuid }
         let clientMsgId = message.clientMsgId.trimmingCharacters(in: .whitespacesAndNewlines)
         return clientMsgId.isEmpty ? nil : clientMsgId
+    }
+
+    private func insertSatisfactionCardIfNeeded(for conversationId: String) {
+        guard let value = satisfactionByConversation[conversationId], let close = closeRows[conversationId] else { return }
+        if let existing = satisfactionCards[conversationId] {
+            (existing as? SatisfactionCardView)?.update(value)
+            return
+        }
+        let card = SatisfactionCardView(value: value)
+        card.onOpen = { [weak self] in self?.presentSatisfaction(for: conversationId) }
+        satisfactionCards[conversationId] = card
+        guard let index = stack.arrangedSubviews.firstIndex(where: { $0 === close }) else { return }
+        stack.insertArrangedSubview(card, at: index + 1)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        requestMessageScrollToBottom()
+    }
+
+    private func updateSatisfactionCard(for conversationId: String) {
+        guard let value = satisfactionByConversation[conversationId] else { return }
+        if let card = satisfactionCards[conversationId] as? SatisfactionCardView { card.update(value) }
+        else { insertSatisfactionCardIfNeeded(for: conversationId) }
+    }
+
+    private func maybePresentSatisfaction(for conversationId: String) {
+        guard !automaticallyPresentedSatisfaction.contains(conversationId), satisfactionModal == nil,
+              let value = satisfactionByConversation[conversationId], value.status == "pending", value.isPendingAndValid,
+              closeRows[conversationId] != nil else { return }
+        automaticallyPresentedSatisfaction.insert(conversationId)
+        presentSatisfaction(for: conversationId)
+    }
+
+    private func presentSatisfaction(for conversationId: String) {
+        guard satisfactionModal == nil, let value = satisfactionByConversation[conversationId], value.isPendingAndValid else { return }
+        satisfactionConversationId = conversationId
+        let sheet = SatisfactionSheetViewController(
+            value: value,
+            submit: { solved, rating, remark in
+                let result = try await HermesLiveChat.shared.submitSatisfaction(conversationId: conversationId, solved: solved, rating: rating, remark: remark)
+                await MainActor.run { self.satisfactionByConversation[conversationId] = result; self.updateSatisfactionCard(for: conversationId); self.satisfactionModal = nil }
+                return result
+            },
+            skip: {
+                do {
+                    let result = try await HermesLiveChat.shared.skipSatisfaction(conversationId: conversationId)
+                    await MainActor.run { self.satisfactionByConversation[conversationId] = result; self.updateSatisfactionCard(for: conversationId); self.satisfactionModal = nil }
+                } catch { }
+            }
+        )
+        satisfactionModal = sheet.view
+        present(sheet, animated: true) { [weak self] in self?.satisfactionModal = sheet.view }
     }
 
     @discardableResult
