@@ -104,6 +104,10 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   // loaded until the visitor taps the toggle bar or scrolls to the top.
   List<String> _historyConversationIds = const [];
   ConversationSatisfaction? _satisfaction;
+  // 评价归属的闭会话 ID：关单后 Session 会清空 currentConversationId，
+  // 必须独立记录，否则永远打不开评价弹窗。
+  String? _satisfactionConversationId;
+  final Set<String> _satisfactionAutoShown = <String>{};
   bool _historyLoading = false;
 
   @override
@@ -181,7 +185,11 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
           conversations,
           conversationId,
         );
-        _satisfaction = conversations.where((c) => c.uuid == conversationId).firstOrNull?.satisfaction;
+        final pendingClosed = conversations.where((c) => c.status == 'closed' && c.satisfaction?.status == 'pending').firstOrNull;
+        if (pendingClosed != null) {
+          _satisfactionConversationId = pendingClosed.uuid;
+          _satisfaction = pendingClosed.satisfaction;
+        }
       } catch (_) {
         // History discovery is best-effort; the active thread and sending still
         // work without it.
@@ -312,7 +320,10 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         _mergeMessages([message]);
       case ConversationUpdated(:final conversation):
         setState(() {
-          _satisfaction = conversation.satisfaction;
+          if (conversation.satisfaction != null) {
+            _satisfactionConversationId = conversation.uuid;
+            _satisfaction = conversation.satisfaction;
+          }
           if (conversation.status == 'closed') {
             _conversationClosed = true;
             _hasSession = false;
@@ -321,6 +332,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
             _hasSession = true;
           }
         });
+        _maybeAutoOpenSatisfaction();
       case MessageRead():
         break;
       case HermesError(:final error):
@@ -520,9 +532,9 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
                   Expanded(
                     child: _buildMessageList(colorScheme),
                   ),
-                  if (_satisfaction != null)
+                  if (_visibleSatisfaction != null)
                     _SatisfactionCard(
-                      satisfaction: _satisfaction!,
+                      satisfaction: _visibleSatisfaction!,
                       onTap: _openSatisfaction,
                     ),
                   _Composer(
@@ -600,12 +612,54 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   }
 
 
+  bool _satisfactionExpired(ConversationSatisfaction value) =>
+      (value.status == 'pending' || value.status == 'skipped') &&
+      value.expiresAt != null &&
+      DateTime.now().millisecondsSinceEpoch ~/ 1000 >= value.expiresAt!;
+
+  // 客户端过期投影与后端读接口一致，避免展示仍可提交的评价入口。
+  ConversationSatisfaction? get _visibleSatisfaction {
+    final value = _satisfaction;
+    if (value == null || value.status == 'not_invited') return null;
+    if (_satisfactionExpired(value)) {
+      return ConversationSatisfaction(
+        status: 'expired',
+        invitedAt: value.invitedAt,
+        expiresAt: value.expiresAt,
+        evaluatedAt: value.evaluatedAt,
+        formConfig: value.formConfig,
+      );
+    }
+    return value;
+  }
+
   Future<void> _openSatisfaction() async {
-    final id = _client.currentConversationId;
+    final id = _satisfactionConversationId;
     final sat = _satisfaction;
-    if (id == null || sat == null) return;
-    final result = await showModalBottomSheet<ConversationSatisfaction>(context: context, isScrollControlled: true, builder: (_) => _SatisfactionSheet(client: _client, conversationId: id, satisfaction: sat));
+    if (id == null || id.isEmpty || sat == null) return;
+    if (sat.status != 'pending' && sat.status != 'skipped') return;
+    if (_satisfactionExpired(sat)) {
+      setState(() {});
+      return;
+    }
+    final result = await showModalBottomSheet<ConversationSatisfaction>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _SatisfactionSheet(client: _client, conversationId: id, satisfaction: sat),
+    );
     if (mounted && result != null) setState(() => _satisfaction = result);
+  }
+
+  // 仅 pending 且未过期时自动弹出；每个会话每个页面周期只自动弹一次。
+  void _maybeAutoOpenSatisfaction() {
+    final id = _satisfactionConversationId;
+    final sat = _satisfaction;
+    if (id == null || id.isEmpty || sat == null) return;
+    if (sat.status != 'pending' || _satisfactionExpired(sat)) return;
+    if (!_satisfactionAutoShown.add(id)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _openSatisfaction();
+    });
   }
 
   // _welcomeMessage builds the synthetic greeting bubble. Its createdAt is
@@ -645,8 +699,33 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
 
 class _SatisfactionCard extends StatelessWidget {
   const _SatisfactionCard({required this.satisfaction, required this.onTap});
-  final ConversationSatisfaction satisfaction; final VoidCallback onTap;
-  @override Widget build(BuildContext context) { final active = satisfaction.status == 'pending' || satisfaction.status == 'skipped'; final title = satisfaction.status == 'evaluated' ? 'Thank you for your feedback' : satisfaction.status == 'expired' ? 'Feedback expired' : 'Rate this conversation'; return Card(child: ListTile(title: Text(title), onTap: active ? onTap : null)); }
+  final ConversationSatisfaction satisfaction;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = satisfaction.status == 'pending' || satisfaction.status == 'skipped';
+    final config = satisfaction.formConfig;
+    final title = switch (satisfaction.status) {
+      'evaluated' => (config?.thankYouText?.trim().isNotEmpty ?? false) ? config!.thankYouText! : 'Thank you for your feedback!',
+      'expired' => 'Rating expired',
+      // 流内卡片标题固定为“评价本次服务”，不复用弹窗标题。
+      _ => 'Rate this service',
+    };
+    final details = <String>[];
+    if (satisfaction.solved != null) details.add(satisfaction.solved! ? 'Solved' : 'Not solved');
+    if (satisfaction.rating != null) details.add('★' * satisfaction.rating!.clamp(0, 5));
+    final remark = satisfaction.remark;
+    if (remark != null && remark.trim().isNotEmpty) details.add('“$remark”');
+    return Card(
+      child: ListTile(
+        title: Text(title),
+        subtitle: satisfaction.status == 'evaluated' && details.isNotEmpty ? Text(details.join(' · ')) : null,
+        trailing: active ? const Icon(Icons.chevron_right) : null,
+        onTap: active ? onTap : null,
+      ),
+    );
+  }
 }
 class _SatisfactionSheet extends StatefulWidget { const _SatisfactionSheet({required this.client, required this.conversationId, required this.satisfaction}); final HermesLiveChat client; final String conversationId; final ConversationSatisfaction satisfaction; @override State<_SatisfactionSheet> createState() => _SatisfactionSheetState(); }
 class _SatisfactionSheetState extends State<_SatisfactionSheet> {
@@ -655,11 +734,29 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
   final remark = TextEditingController();
   bool submitting = false;
   String? error;
+  // 手势/遮罩关闭必须与 × 一致触发 skip，不能停留在 pending。
+  bool settled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final ratingItem = widget.satisfaction.formConfig?.ratingItem;
+    if (ratingItem?['enabled'] == true && ratingItem?['default_select'] == 'five_stars') {
+      rating = 5;
+    }
+  }
 
   @override
   void dispose() {
     remark.dispose();
     super.dispose();
+  }
+
+  // 未完成提交/跳过就被关掉时，按暂不评价处理。
+  void _skipOnDismiss() {
+    if (settled) return;
+    settled = true;
+    unawaited(widget.client.skipSatisfaction(conversationId: widget.conversationId).catchError((Object _) => widget.satisfaction));
   }
 
   Future<void> _submit() async {
@@ -703,6 +800,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
         remark: text.isEmpty ? null : text,
       );
       if (!mounted) return;
+      settled = true;
       Navigator.pop(context, result);
     } on HermesLiveChatException catch (exception) {
       if (!mounted) return;
@@ -721,6 +819,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     try {
       final result = await widget.client.skipSatisfaction(conversationId: widget.conversationId);
       if (!mounted) return;
+      settled = true;
       Navigator.pop(context, result);
     } on HermesLiveChatException catch (exception) {
       if (!mounted) return;
@@ -739,14 +838,19 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     final remarkItem = config?.remarkItem;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final ratingLabels = (ratingItem?['labels'] as Map?)?.map((key, value) => MapEntry('$key', '$value')) ?? const <String, String>{};
-    return Padding(
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _skipOnDismiss();
+      },
+      child: Padding(
       padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(config?.modalTitle ?? 'Rate this conversation', style: Theme.of(context).textTheme.titleMedium),
+            Text(config?.modalTitle ?? 'Rate this service', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 16),
             if (solvedItem?['enabled'] == true) ...[
               Text('${solvedItem?['prompt'] ?? ''}', style: Theme.of(context).textTheme.bodyMedium),
@@ -812,6 +916,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
             ),
           ],
         ),
+      ),
       ),
     );
   }

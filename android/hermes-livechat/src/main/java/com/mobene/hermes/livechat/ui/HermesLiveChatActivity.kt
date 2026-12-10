@@ -30,7 +30,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.app.Dialog
-import android.view.inputmethod.InputMethodManager
 import com.mobene.hermes.livechat.Conversation
 import com.mobene.hermes.livechat.ConversationSatisfaction
 import com.mobene.hermes.livechat.HermesLiveChat
@@ -131,6 +130,8 @@ class HermesLiveChatActivity : Activity() {
     override fun onDestroy() {
         eventsJob?.cancel()
         scope.cancel()
+        satisfactionDialog?.dismiss()
+        satisfactionDialog = null
         super.onDestroy()
     }
 
@@ -424,38 +425,174 @@ class HermesLiveChatActivity : Activity() {
         }
     }
 
+    private fun satisfactionExpired(sat: ConversationSatisfaction): Boolean {
+        if (sat.status == "expired") return true
+        if (sat.status != "pending" && sat.status != "skipped") return false
+        val expiresAt = sat.expiresAt ?: return false
+        return System.currentTimeMillis() / 1000 >= expiresAt
+    }
+
     private fun renderSatisfaction(conversation: Conversation, sat: ConversationSatisfaction, auto: Boolean) {
         satisfactionCards[conversation.uuid]?.let(messages::removeView)
-        val expired = sat.status == "expired" || (sat.expiresAt != null && System.currentTimeMillis() / 1000 >= sat.expiresAt)
+        satisfactionCards.remove(conversation.uuid)
+        if (sat.status == "not_invited") return
+        val expired = satisfactionExpired(sat)
+        val config = sat.formConfig
         val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xfff1f5f9.toInt()) }
         val title = TextView(this).apply { textSize = 15f }
         val action = Button(this)
         when {
-            expired -> { title.text = "Evaluation expired"; action.visibility = View.GONE }
-            sat.status == "evaluated" -> { title.text = sat.formConfig?.thankYouText?.takeIf { it.isNotBlank() } ?: "Thank you for your feedback!"; action.visibility = View.GONE }
-            sat.status == "pending" || sat.status == "skipped" -> { title.text = "Rate this conversation"; action.text = "Rate now"; action.setOnClickListener { showSatisfactionDialog(conversation, sat) }; if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) card.post { showSatisfactionDialog(conversation, sat) } }
-            else -> return
+            expired -> { title.text = "Rating expired"; action.visibility = View.GONE }
+            sat.status == "evaluated" -> {
+                title.text = config?.thankYouText?.takeIf { it.isNotBlank() } ?: "Thank you for your feedback!"
+                action.visibility = View.GONE
+                val parts = mutableListOf<String>()
+                sat.solved?.let { parts.add(if (it) "Solved" else "Not solved") }
+                sat.rating?.let { parts.add("★".repeat(it.coerceIn(0, 5))) }
+                sat.remark?.takeIf { it.isNotBlank() }?.let { parts.add("“$it”") }
+                if (parts.isNotEmpty()) card.addView(TextView(this).apply { text = parts.joinToString(" · "); textSize = 13f })
+            }
+            else -> {
+                // 流内卡片标题固定为“评价本次服务”，不复用弹窗标题。
+                title.text = "Rate this service"; action.text = "Rate now"
+                action.setOnClickListener { showSatisfactionDialog(conversation, sat) }
+                if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) {
+                    card.post { showSatisfactionDialog(conversation, sat) }
+                }
+            }
         }
         card.addView(title); card.addView(action); messages.addView(card); satisfactionCards[conversation.uuid] = card
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
     private fun showSatisfactionDialog(conversation: Conversation, sat: ConversationSatisfaction) {
-        satisfactionDialog?.dismiss(); val dialog = Dialog(this); satisfactionDialog = dialog
+        if (satisfactionExpired(sat)) { renderSatisfaction(conversation, sat, false); return }
+        satisfactionDialog?.dismiss()
+        val dialog = Dialog(this); satisfactionDialog = dialog
         val config = sat.formConfig
-        val solvedConfig = config?.solvedItem
+        // JSONObject? 在 lambda / && 链中不会被智能转换为非空，这里一次性取出开关与文案。
+        val solvedItem = config?.solvedItem
+        val ratingItem = config?.ratingItem
+        val remarkItem = config?.remarkItem
+        val solvedEnabled = solvedItem?.optBoolean("enabled") == true
+        val solvedRequired = solvedItem?.optBoolean("required") == true
+        val ratingEnabled = ratingItem?.optBoolean("enabled") == true
+        val ratingRequired = ratingItem?.optBoolean("required") == true
+        val remarkEnabled = remarkItem?.optBoolean("enabled") == true
+        val remarkRequired = remarkItem?.optBoolean("required") == true
+        val requireOnLowRating = remarkItem?.optBoolean("require_on_low_rating") == true
+        val remarkPlaceholder = remarkItem?.optString("placeholder")?.takeIf { it.isNotBlank() } ?: "Share your feedback"
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(18)) }
+        box.addView(TextView(this).apply { text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "Rate this service"; textSize = 18f })
+
         var solvedValue: Boolean? = null
-        val solvedLabel = solvedConfig?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved"
-        val solved = Button(this).apply { text = solvedLabel; setOnClickListener { solvedValue = if (solvedValue == true) null else true; text = if (solvedValue == true) solvedLabel else solvedLabel } }
-        val remarkConfig = config?.remarkItem
-        val remark = EditText(this).apply { hint = remarkConfig?.optString("placeholder")?.takeIf { it.isNotBlank() } ?: "Share your feedback"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; maxLines = 4 }
+        if (solvedEnabled) {
+            val prompt = solvedItem?.optString("prompt")?.takeIf { it.isNotBlank() } ?: "Was your issue resolved?"
+            box.addView(TextView(this).apply { text = (if (solvedRequired) "* " else "") + prompt })
+            val yes = Button(this).apply { text = solvedItem?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved" }
+            val no = Button(this).apply { text = solvedItem?.optString("unsolved_label")?.takeIf { it.isNotBlank() } ?: "Not solved" }
+            val refresh = {
+                yes.alpha = if (solvedValue == true) 1f else 0.6f
+                no.alpha = if (solvedValue == false) 1f else 0.6f
+            }
+            yes.setOnClickListener { solvedValue = if (solvedValue == true) null else true; refresh() }
+            no.setOnClickListener { solvedValue = if (solvedValue == false) null else false; refresh() }
+            refresh()
+            box.addView(LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; addView(yes); addView(no) })
+        }
+
+        var ratingValue: Int? = if (ratingItem?.optString("default_select") == "five_stars") 5 else null
+        val ratingLabels = ratingItem?.optJSONObject("labels")
+        val ratingCaption = TextView(this)
+        val remarkHint = TextView(this).apply { textSize = 13f }
+        val remark = EditText(this).apply {
+            hint = remarkPlaceholder
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 4
+            filters = arrayOf(android.text.InputFilter.LengthFilter(500))
+        }
+        val levelsJson = remarkItem?.optJSONArray("required_rating_levels")
+        val lowRatingLevels = (0 until (levelsJson?.length() ?: 0)).mapNotNull { levelsJson?.optInt(it) }
+        val remarkRequiredNow = {
+            val selected = ratingValue
+            remarkEnabled &&
+                (remarkRequired ||
+                    (ratingEnabled && requireOnLowRating && selected != null && lowRatingLevels.contains(selected)))
+        }
+        val refreshRemarkHint = {
+            remarkHint.text = remarkPlaceholder + if (remarkRequiredNow()) " (required)" else ""
+        }
+        // 星级与备注提示互相依赖：用局部 lambda 变量承载刷新，避免前向引用未初始化的属性。
+        val starButtons = (1..5).map { Button(this).apply { text = "☆"; textSize = 22f } }
+        val refreshStars: () -> Unit = {
+            starButtons.forEachIndexed { index, button ->
+                val value = index + 1
+                button.text = if (value <= (ratingValue ?: 0)) "★" else "☆"
+            }
+            ratingCaption.text = ratingValue?.let { ratingLabels?.optString("$it")?.takeIf { label -> label.isNotBlank() } ?: "$it stars" } ?: "Tap a star to rate"
+            refreshRemarkHint()
+        }
+        if (ratingEnabled) {
+            // 星级即使必填也不展示红色 *，按需求以引导文案提示。
+            val stars = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            starButtons.forEachIndexed { index, button ->
+                val value = index + 1
+                button.setOnClickListener { ratingValue = if (ratingValue == value) null else value; refreshStars() }
+                stars.addView(button)
+            }
+            box.addView(stars); box.addView(ratingCaption)
+        }
+        if (remarkEnabled) {
+            box.addView(remarkHint); box.addView(remark)
+        }
+        refreshStars()
+
         val error = TextView(this).apply { setTextColor(Color.RED) }
         val submit = Button(this).apply { text = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: "Submit" }
         val skip = Button(this).apply { text = "Not now" }
-        box.addView(TextView(this).apply { text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "How was your experience?"; textSize = 18f }); box.addView(solved); box.addView(remark); box.addView(error); box.addView(submit); box.addView(skip)
-        submit.setOnClickListener { if (solvedValue == null) { error.text = "Please select whether your issue was solved"; return@setOnClickListener }; submit.isEnabled = false; scope.launch { runCatching { HermesLiveChat.submitSatisfaction(conversation.uuid, SatisfactionSubmission(solvedValue, null, remark.text.toString())) }.onSuccess { dialog.dismiss() }.onFailure { submit.isEnabled = true; error.text = it.message ?: "Submission failed" } } }
-        skip.setOnClickListener { scope.launch { runCatching { HermesLiveChat.skipSatisfaction(conversation.uuid) }; dialog.dismiss() } }
-        dialog.setContentView(ScrollView(this).apply { addView(box) }); dialog.show(); dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        box.addView(error); box.addView(submit); box.addView(skip)
+
+        submit.setOnClickListener {
+            val text = remark.text.toString().trim()
+            if (solvedEnabled && solvedRequired && solvedValue == null) {
+                error.text = "Please select whether your issue was resolved"; return@setOnClickListener
+            }
+            if (ratingEnabled && ratingRequired && ratingValue == null) {
+                error.text = "Please select a rating"; return@setOnClickListener
+            }
+            if (remarkEnabled && remarkRequired && text.isEmpty()) {
+                error.text = "Please enter your feedback"; return@setOnClickListener
+            }
+            if (remarkRequiredNow() && text.isEmpty()) {
+                error.text = "Please tell us why you chose this rating"; return@setOnClickListener
+            }
+            submit.isEnabled = false; error.text = ""
+            scope.launch {
+                runCatching {
+                    HermesLiveChat.submitSatisfaction(
+                        conversation.uuid,
+                        SatisfactionSubmission(solvedValue, ratingValue, text.takeIf { it.isNotEmpty() }),
+                    )
+                }.onSuccess { result ->
+                    dialog.dismiss()
+                    renderSatisfaction(conversation, result, false)
+                }.onFailure { failure ->
+                    submit.isEnabled = true
+                    error.text = failure.message ?: "Submission failed"
+                }
+            }
+        }
+        skip.setOnClickListener {
+            skip.isEnabled = false
+            scope.launch {
+                runCatching { HermesLiveChat.skipSatisfaction(conversation.uuid) }
+                    .onSuccess { result -> dialog.dismiss(); renderSatisfaction(conversation, result, false) }
+                    .onFailure { failure -> skip.isEnabled = true; error.text = failure.message ?: "Could not skip evaluation" }
+            }
+        }
+        dialog.setContentView(ScrollView(this).apply { addView(box) })
+        dialog.show()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
     private fun loadWelcome() {
@@ -656,9 +793,12 @@ class HermesLiveChatActivity : Activity() {
         val activeId = HermesLiveChat.currentConversationId
         // Closed conversations are not loaded eagerly: record their ids so the
         // toggle bar knows there is earlier history to pull in on demand.
-        historyConversationIds = runCatching {
-            closedConversationIds(HermesLiveChat.conversations(), activeId)
-        }.getOrDefault(emptyList())
+        val listedConversations = runCatching { HermesLiveChat.conversations() }.getOrDefault(emptyList())
+        historyConversationIds = closedConversationIds(listedConversations, activeId)
+        // 重开页面时按服务端持久化的 pending 状态补弹；skipped/evaluated/expired 绝不打扰。
+        listedConversations
+            .filter { it.status == "closed" && it.satisfaction?.status == "pending" }
+            .forEach { conversation -> conversation.satisfaction?.let { renderSatisfaction(conversation, it, true) } }
         activeId?.let { conversationId ->
             HermesLiveChat.history(conversationId).forEach { addMessage(it, allowPendingClaim = false) }
         }

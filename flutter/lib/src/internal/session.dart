@@ -28,6 +28,7 @@ class Session {
   final RealtimeTransport transport;
   final SessionStore store;
   final DedupCache _dedup = DedupCache();
+  final Map<String, Conversation> _knownConversations = {};
 
   final _events = StreamController<HermesLiveChatEvent>.broadcast();
   Stream<HermesLiveChatEvent> get events => _events.stream;
@@ -76,6 +77,7 @@ class Session {
       _currentConversationId ??= cached?.lastConversationId;
     } else {
       _currentConversationId = null;
+      _knownConversations.clear();
     }
     if (cached != null && matches && !_isExpired(cached.tokenExp)) {
       _stored = cached;
@@ -269,7 +271,11 @@ class Session {
   // in as history on demand.
   Future<List<Conversation>> conversations() async {
     final token = await _validToken();
-    return api.listConversations(visitorToken: token);
+    final values = await api.listConversations(visitorToken: token);
+    for (final value in values) {
+      _knownConversations[value.uuid] = value;
+    }
+    return values;
   }
 
   // conversationMessages fetches a conversation's messages WITHOUT marking it as
@@ -292,11 +298,34 @@ class Session {
 
   Future<ConversationSatisfaction> submitSatisfaction({required String conversationId, bool? solved, int? rating, String? remark}) async {
     final result = await api.submitSatisfaction(visitorToken: await _validToken(), conversationId: conversationId, solved: solved, rating: rating, remark: remark);
+    _publishSatisfactionUpdate(conversationId, result);
     return result;
   }
 
   Future<ConversationSatisfaction> skipSatisfaction({required String conversationId}) async {
-    return api.skipSatisfaction(visitorToken: await _validToken(), conversationId: conversationId);
+    final result = await api.skipSatisfaction(visitorToken: await _validToken(), conversationId: conversationId);
+    _publishSatisfactionUpdate(conversationId, result);
+    return result;
+  }
+
+  // 提交/跳过后向内置页面与 Headless 宿主广播最新评价状态。
+  void _publishSatisfactionUpdate(String conversationId, ConversationSatisfaction satisfaction) {
+    final existing = _knownConversations[conversationId];
+    final conversation = Conversation(
+      uuid: conversationId,
+      status: existing?.status ?? 'closed',
+      channelType: existing?.channelType ?? 'app',
+      channelId: existing?.channelId ?? config.appKey,
+      assigneeType: existing?.assigneeType,
+      assigneeCode: existing?.assigneeCode,
+      lastMessagePreview: existing?.lastMessagePreview,
+      lastMessageAt: existing?.lastMessageAt,
+      createdAt: existing?.createdAt,
+      closedBy: existing?.closedBy,
+      satisfaction: satisfaction,
+    );
+    _knownConversations[conversationId] = conversation;
+    _events.add(ConversationUpdated(conversation: conversation));
   }
 
 
@@ -489,6 +518,7 @@ class Session {
       return;
     }
     _stored = null;
+    _knownConversations.clear();
     _currentConversationId = null;
     await store.clear(config.appKey);
     await disconnect();
@@ -596,6 +626,7 @@ class Session {
   }
 
   void _rememberPublicationConversation(Conversation conversation) {
+    _knownConversations[conversation.uuid] = conversation;
     if (conversation.status == 'closed') {
       _forgetCurrentConversation(conversation.uuid);
       return;

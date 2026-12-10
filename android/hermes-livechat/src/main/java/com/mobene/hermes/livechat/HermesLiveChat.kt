@@ -35,6 +35,7 @@ object HermesLiveChat {
     private var realtimeToken: String? = null
     private var realtimeState: LiveChatConnectionState = LiveChatConnectionState.IDLE
     private val seen = LinkedHashSet<String>()
+    private val knownConversations = mutableMapOf<String, Conversation>()
 
     var currentConversationId: String? = null
         private set
@@ -54,6 +55,7 @@ object HermesLiveChat {
         currentConversationId = null
         stored = null
         seen.clear()
+        knownConversations.clear()
     }
 
     suspend fun prefetchWelcome(locale: String? = null): String {
@@ -204,16 +206,44 @@ object HermesLiveChat {
     // conversations lists the visitor's recent conversations (active + closed),
     // newest first. Used by the UI to discover closed-conversation ids it can
     // pull in as history on demand.
-    suspend fun conversations(): List<Conversation> = requireApi().conversations(validToken())
-
-    suspend fun submitSatisfaction(conversationId: String, submission: SatisfactionSubmission): ConversationSatisfaction? {
-        val json = requireApi().submitSatisfaction(validToken(), conversationId, submission)
-        return json.optJSONObject("satisfaction")?.let(ConversationSatisfaction::fromJson)
+    suspend fun conversations(): List<Conversation> = requireApi().conversations(validToken()).also { values ->
+        values.forEach { knownConversations[it.uuid] = it }
     }
 
-    suspend fun skipSatisfaction(conversationId: String): ConversationSatisfaction? {
+    // 后端 data 本身就是 SatisfactionDTO；兼容嵌套 satisfaction 键，不能固定只读嵌套字段。
+    suspend fun submitSatisfaction(conversationId: String, submission: SatisfactionSubmission): ConversationSatisfaction {
+        val json = requireApi().submitSatisfaction(validToken(), conversationId, submission)
+        val satisfaction = ConversationSatisfaction.fromJson(json.optJSONObject("satisfaction") ?: json)
+        publishSatisfactionUpdate(conversationId, satisfaction)
+        return satisfaction
+    }
+
+    suspend fun skipSatisfaction(conversationId: String): ConversationSatisfaction {
         val json = requireApi().skipSatisfaction(validToken(), conversationId)
-        return json.optJSONObject("satisfaction")?.let(ConversationSatisfaction::fromJson)
+        val satisfaction = ConversationSatisfaction.fromJson(json.optJSONObject("satisfaction") ?: json)
+        publishSatisfactionUpdate(conversationId, satisfaction)
+        return satisfaction
+    }
+
+    // 提交/跳过后立即向内置页面与 Headless 宿主广播最新评价状态。
+    private fun publishSatisfactionUpdate(conversationId: String, satisfaction: ConversationSatisfaction) {
+        val existing = knownConversations[conversationId]
+        val conversation = existing?.copy(satisfaction = satisfaction) ?: Conversation(
+            uuid = conversationId,
+            status = "closed",
+            assigneeType = null,
+            assigneeCode = null,
+            channelType = "app",
+            channelId = config?.appKey.orEmpty(),
+            lastMessageAt = null,
+            lastMessagePreview = null,
+            unreadCountVisitor = 0,
+            createdAt = null,
+            closedBy = null,
+            satisfaction = satisfaction,
+        )
+        knownConversations[conversationId] = conversation
+        _events.tryEmit(HermesLiveChatEvent.ConversationUpdated(conversation, null))
     }
 
     // conversationMessages fetches a conversation's messages WITHOUT marking it as
@@ -266,6 +296,7 @@ object HermesLiveChat {
         stored = null
         currentConversationId = null
         seen.clear()
+        knownConversations.clear()
     }
 
     private fun handlePublication(payload: JSONObject) {

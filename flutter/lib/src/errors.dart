@@ -13,6 +13,9 @@ enum HermesLiveChatError {
   // Conversation / message
   conversationForbidden,
   conversationClosed,
+  satisfactionExpired,
+  satisfactionAlreadyEvaluated,
+  satisfactionUnavailable,
   messageRateLimited,
   contentInvalid,
   attachmentTooLarge,
@@ -84,6 +87,15 @@ HermesLiveChatError _mapBackendCode(int status, String? code) {
     case '70025':
     case 'LC_CONV_CLOSED':
       return HermesLiveChatError.conversationClosed;
+    case '70055':
+    case 'LC_SATISFACTION_EXPIRED':
+      return HermesLiveChatError.satisfactionExpired;
+    case '70056':
+    case 'LC_SATISFACTION_ALREADY_EVALUATED':
+      return HermesLiveChatError.satisfactionAlreadyEvaluated;
+    case '70057':
+    case 'LC_SATISFACTION_UNAVAILABLE':
+      return HermesLiveChatError.satisfactionUnavailable;
     case 'LC_MESSAGE_RATE_LIMITED':
       return HermesLiveChatError.messageRateLimited;
     case 'LC_CONTENT_INVALID':

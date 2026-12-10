@@ -882,16 +882,22 @@ public final class HermesLiveChatViewController: UIViewController {
     }
 
     private func insertSatisfactionCardIfNeeded(for conversationId: String) {
-        guard let value = satisfactionByConversation[conversationId], let close = closeRows[conversationId] else { return }
-        if let existing = satisfactionCards[conversationId] {
-            (existing as? SatisfactionCardView)?.update(value)
+        guard let value = satisfactionByConversation[conversationId] else { return }
+        if let existing = satisfactionCards[conversationId] as? SatisfactionCardView {
+            existing.update(value)
             return
         }
         let card = SatisfactionCardView(value: value)
         card.onOpen = { [weak self] in self?.presentSatisfaction(for: conversationId) }
         satisfactionCards[conversationId] = card
-        guard let index = stack.arrangedSubviews.firstIndex(where: { $0 === close }) else { return }
-        stack.insertArrangedSubview(card, at: index + 1)
+        // 接待方案可以不配置结束语；此时没有 close 气泡，卡片追加到消息流末尾，
+        // 不能因为缺少 close 行就永久不展示评价入口。
+        if let close = closeRows[conversationId],
+           let index = stack.arrangedSubviews.firstIndex(where: { $0 === close }) {
+            stack.insertArrangedSubview(card, at: index + 1)
+        } else {
+            stack.addArrangedSubview(card)
+        }
         card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         requestMessageScrollToBottom()
     }
@@ -904,8 +910,7 @@ public final class HermesLiveChatViewController: UIViewController {
 
     private func maybePresentSatisfaction(for conversationId: String) {
         guard !automaticallyPresentedSatisfaction.contains(conversationId), satisfactionModal == nil,
-              let value = satisfactionByConversation[conversationId], value.status == "pending", value.isPendingAndValid,
-              closeRows[conversationId] != nil else { return }
+              let value = satisfactionByConversation[conversationId], value.status == "pending", value.isPendingAndValid else { return }
         automaticallyPresentedSatisfaction.insert(conversationId)
         presentSatisfaction(for: conversationId)
     }
@@ -924,7 +929,10 @@ public final class HermesLiveChatViewController: UIViewController {
                 do {
                     let result = try await HermesLiveChat.shared.skipSatisfaction(conversationId: conversationId)
                     await MainActor.run { self.satisfactionByConversation[conversationId] = result; self.updateSatisfactionCard(for: conversationId); self.satisfactionModal = nil }
-                } catch { }
+                } catch {
+                    // 跳过失败时必须清空弹窗占用，否则后续再也无法重新打开评价窗口。
+                    await MainActor.run { self.satisfactionModal = nil }
+                }
             }
         )
         satisfactionModal = sheet.view
