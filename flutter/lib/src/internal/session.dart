@@ -247,7 +247,6 @@ class Session {
   }) async {
     final token = await _validToken();
     await api.markRead(visitorToken: token, messageId: messageId);
-    _rememberConversation(conversationId);
   }
 
   Future<List<Message>> history({
@@ -271,9 +270,18 @@ class Session {
   // in as history on demand.
   Future<List<Conversation>> conversations() async {
     final token = await _validToken();
+    final previousId = _currentConversationId;
     final values = await api.listConversations(visitorToken: token);
     for (final value in values) {
       _knownConversations[value.uuid] = value;
+    }
+    if (_currentConversationId == previousId) {
+      final active = values.where((item) => item.status != 'closed').firstOrNull;
+      if (active != null) {
+        _rememberConversation(active.uuid);
+      } else if (values.any((item) => item.uuid == previousId && item.status == 'closed')) {
+        _forgetCurrentConversation(previousId);
+      }
     }
     return values;
   }
@@ -313,7 +321,7 @@ class Session {
     final existing = _knownConversations[conversationId];
     final conversation = Conversation(
       uuid: conversationId,
-      status: existing?.status ?? 'closed',
+      status: 'closed',
       channelType: existing?.channelType ?? 'app',
       channelId: existing?.channelId ?? config.appKey,
       assigneeType: existing?.assigneeType,
@@ -324,7 +332,7 @@ class Session {
       closedBy: existing?.closedBy,
       satisfaction: satisfaction,
     );
-    _knownConversations[conversationId] = conversation;
+    _rememberPublicationConversation(conversation);
     _events.add(ConversationUpdated(conversation: conversation));
   }
 
@@ -648,17 +656,15 @@ class Session {
         tokenExp: stored.tokenExp,
         realtimeUrl: stored.realtimeUrl,
         lastConversationId: id,
+        identityKey: stored.identityKey,
       );
       store.save(_stored!);
     }
   }
 
   void _forgetCurrentConversation(String? id) {
-    final shouldClear =
-        id == null || id.isEmpty || _currentConversationId == id;
-    if (shouldClear) {
-      _currentConversationId = null;
-    }
+    if (id == null || id != _currentConversationId) return;
+    _currentConversationId = null;
     final stored = _stored;
     if (stored != null) {
       _stored = StoredSession(
@@ -668,7 +674,7 @@ class Session {
         token: stored.token,
         tokenExp: stored.tokenExp,
         realtimeUrl: stored.realtimeUrl,
-        lastConversationId: shouldClear ? null : stored.lastConversationId,
+        identityKey: stored.identityKey,
       );
       store.save(_stored!);
     }
