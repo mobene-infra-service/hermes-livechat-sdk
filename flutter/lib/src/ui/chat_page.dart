@@ -103,10 +103,12 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   // demand. Populated when a session opens; the messages themselves are not
   // loaded until the visitor taps the toggle bar or scrolls to the top.
   List<String> _historyConversationIds = const [];
-  ConversationSatisfaction? _satisfaction;
-  // 评价归属的闭会话 ID：关单后 Session 会清空 currentConversationId，
-  // 必须独立记录，否则永远打不开评价弹窗。
-  String? _satisfactionConversationId;
+  // Session clears its active ID before broadcasting a close. Keep the thread
+  // on screen distinct from the historical card the visitor is interacting with.
+  String? _displayedConversationId;
+  String? _restoredInviteId;
+  final _satisfactions = <String, ConversationSatisfaction>{};
+  ModalBottomSheetRoute<ConversationSatisfaction>? _satisfactionRoute;
   final Set<String> _satisfactionAutoShown = <String>{};
   bool _historyLoading = false;
 
@@ -114,6 +116,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   void initState() {
     super.initState();
     _client = widget.client ?? HermesLiveChat.instance;
+    _displayedConversationId = _client.currentConversationId;
     _events = _client.events.listen(_handleEvent);
     _scroll.addListener(_onScroll);
     _bootstrap();
@@ -175,7 +178,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       if (!mounted) return;
       _hasSession = true;
       _sessionBlocked = false;
-      final conversationId = _client.currentConversationId;
+      _displayedConversationId = _client.currentConversationId;
       // Closed conversations are not loaded eagerly: record their ids so the
       // toggle bar knows there is earlier history to pull in on demand.
       try {
@@ -183,19 +186,26 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         if (!mounted) return;
         _historyConversationIds = _closedConversationIds(
           conversations,
-          conversationId,
+          _client.currentConversationId,
         );
-        final pendingClosed = conversations.where((c) => c.status == 'closed' && c.satisfaction?.status == 'pending').firstOrNull;
-        if (pendingClosed != null) {
-          _satisfactionConversationId = pendingClosed.uuid;
-          _satisfaction = pendingClosed.satisfaction;
+        for (final conversation in conversations) {
+          _receiveSatisfaction(conversation);
         }
+        final activeId = _client.currentConversationId;
+        if (activeId != null) {
+          _displayActiveThread(activeId);
+        } else if (!_conversationClosed) {
+          _displayedConversationId = null;
+          _restoredInviteId = _historyConversationIds.firstOrNull;
+        }
+        _maybeAutoOpenSatisfaction();
       } catch (_) {
         // History discovery is best-effort; the active thread and sending still
         // work without it.
       }
+      final conversationId = _client.currentConversationId;
       if (conversationId != null && conversationId.isNotEmpty) {
-        final history = await _client.history(conversationId: conversationId);
+        final history = await _client.conversationMessages(conversationId: conversationId);
         if (!mounted) return;
         _mergeMessages(history);
       }
@@ -237,6 +247,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       }
       final messages = await _client.sendTextMessages(text);
       if (!mounted) return;
+      _rememberSentThread();
       _mergeMessages(messages);
     } on HermesLiveChatException catch (error) {
       if (mounted) _input.text = text;
@@ -290,6 +301,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         filename: image.name.isEmpty ? null : image.name,
       );
       if (!mounted) return;
+      _rememberSentThread();
       _mergeMessages(messages);
     } on HermesLiveChatException catch (error) {
       _handleError(error);
@@ -316,27 +328,63 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         setState(() {
           _connectionState = state;
         });
-      case MessageReceived(:final message):
+      case MessageReceived(:final message, :final conversation):
+        _observeConversation(conversation);
         _mergeMessages([message]);
       case ConversationUpdated(:final conversation):
-        setState(() {
-          if (conversation.satisfaction != null) {
-            _satisfactionConversationId = conversation.uuid;
-            _satisfaction = conversation.satisfaction;
-          }
-          if (conversation.status == 'closed') {
-            _conversationClosed = true;
-            _hasSession = false;
-          } else {
-            _conversationClosed = false;
-            _hasSession = true;
-          }
-        });
-        _maybeAutoOpenSatisfaction();
+        _observeConversation(conversation);
       case MessageRead():
         break;
       case HermesError(:final error):
         _handleError(error);
+    }
+  }
+
+  void _rememberSentThread() {
+    final id = _client.currentConversationId;
+    if (id != null) _displayActiveThread(id);
+  }
+
+  void _displayActiveThread(String id) {
+    if (id != _displayedConversationId) _dismissSheet();
+    _restoredInviteId = null;
+    _displayedConversationId = id;
+    _conversationClosed = false;
+    _hasSession = true;
+  }
+
+  void _observeConversation(Conversation conversation) {
+    final id = conversation.uuid;
+    final activeId = _client.currentConversationId;
+    setState(() {
+      _receiveSatisfaction(conversation);
+      if (conversation.status == 'closed') {
+        if (id == (activeId ?? _displayedConversationId)) {
+          _displayedConversationId = id;
+          _conversationClosed = true;
+          _hasSession = false;
+        }
+      } else if (activeId == null || activeId == id) {
+        _displayActiveThread(id);
+      }
+    });
+    _maybeAutoOpenSatisfaction();
+  }
+
+  void _receiveSatisfaction(Conversation conversation) {
+    final sat = conversation.satisfaction;
+    if (sat == null) return;
+    final id = conversation.uuid;
+    final previous = _satisfactions[id]?.status;
+    // A delayed list response or invite must not undo a newer action echo.
+    if ((sat.status == 'pending' || sat.status == 'skipped') && previous != null &&
+        previous != 'pending' && previous != sat.status) {
+      return;
+    }
+    _satisfactions[id] = sat;
+    if (_satisfactionRoute?.settings.name == id && sat.status != 'pending' &&
+        (sat.status != 'skipped' || previous == 'pending')) {
+      _dismissSheet();
     }
   }
 
@@ -532,11 +580,6 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
                   Expanded(
                     child: _buildMessageList(colorScheme),
                   ),
-                  if (_visibleSatisfaction != null)
-                    _SatisfactionCard(
-                      satisfaction: _visibleSatisfaction!,
-                      onTap: _openSatisfaction,
-                    ),
                   _Composer(
                     controller: _input,
                     enabled: !_conversationClosed && !_sessionBlocked,
@@ -574,7 +617,20 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     // tapping it (or scrolling to the top) pulls the messages in.
     final showHistoryToggle = _historyConversationIds.isNotEmpty;
 
-    if (visible.isEmpty && !showHistoryToggle) {
+    // Keep each card in its own thread, even when later conversations have
+    // been appended. A plan without a close phrase uses its last message.
+    final anchors = <String, int>{};
+    for (var i = 0; i < visible.length; i++) {
+      final id = visible[i].conversationId;
+      if (!_satisfactions.containsKey(id)) continue;
+      final previous = anchors[id];
+      if (previous == null || visible[previous].contentType != 'close') anchors[id] = i;
+    }
+    final displayedId = _displayedConversationId ?? _restoredInviteId;
+    final trailingCard = displayedId != null && !anchors.containsKey(displayedId)
+        ? _satisfactionCard(displayedId)
+        : null;
+    if (visible.isEmpty && !showHistoryToggle && trailingCard == null) {
       return Center(
         child: Text(
           '开始输入消息',
@@ -591,7 +647,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         controller: _scroll,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-        itemCount: visible.length + headerCount,
+        itemCount: visible.length + headerCount + (trailingCard == null ? 0 : 1),
         itemBuilder: (context, index) {
           if (showHistoryToggle && index == 0) {
             return _HistoryToggle(
@@ -599,8 +655,13 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
               onTap: _historyLoading ? null : () => unawaited(_loadHistory()),
             );
           }
-          final message = visible[index - headerCount];
-          return _MessageBubble.fromMessage(message);
+          final messageIndex = index - headerCount;
+          if (messageIndex == visible.length) return trailingCard!;
+          final message = visible[messageIndex];
+          final bubble = _MessageBubble.fromMessage(message);
+          if (anchors[message.conversationId] != messageIndex) return bubble;
+          final card = _satisfactionCard(message.conversationId);
+          return card == null ? bubble : Column(children: [bubble, card]);
         },
       ),
     );
@@ -618,8 +679,8 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       DateTime.now().millisecondsSinceEpoch ~/ 1000 >= value.expiresAt!;
 
   // 客户端过期投影与后端读接口一致，避免展示仍可提交的评价入口。
-  ConversationSatisfaction? get _visibleSatisfaction {
-    final value = _satisfaction;
+  ConversationSatisfaction? _visibleSatisfaction(String id) {
+    final value = _satisfactions[id];
     if (value == null || value.status == 'not_invited') return null;
     if (_satisfactionExpired(value)) {
       return ConversationSatisfaction(
@@ -633,32 +694,71 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     return value;
   }
 
-  Future<void> _openSatisfaction() async {
-    final id = _satisfactionConversationId;
-    final sat = _satisfaction;
-    if (id == null || id.isEmpty || sat == null) return;
+  Widget? _satisfactionCard(String id) {
+    final sat = _visibleSatisfaction(id);
+    return sat == null ? null : _SatisfactionCard(
+      satisfaction: sat,
+      onTap: () => _openSatisfaction(id),
+    );
+  }
+
+  // Remove only the route we own. In particular, a late A response must
+  // never pop a newly opened B sheet or the chat page itself.
+  void _dismissSheet() {
+    final route = _satisfactionRoute;
+    _satisfactionRoute = null;
+    if (route != null && route.isActive) route.navigator?.removeRoute(route);
+  }
+
+  Future<void> _openSatisfaction(String id) async {
+    final sat = _satisfactions[id];
+    if (sat == null || _satisfactionRoute != null) return;
     if (sat.status != 'pending' && sat.status != 'skipped') return;
     if (_satisfactionExpired(sat)) {
       setState(() {});
       return;
     }
-    final result = await showModalBottomSheet<ConversationSatisfaction>(
-      context: context,
+    final navigator = Navigator.of(context);
+    final route = ModalBottomSheetRoute<ConversationSatisfaction>(
+      settings: RouteSettings(name: id),
+      capturedThemes: InheritedTheme.capture(from: context, to: navigator.context),
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor ?? Colors.black54,
       isScrollControlled: true,
       builder: (_) => _SatisfactionSheet(client: _client, conversationId: id, satisfaction: sat),
     );
-    if (mounted && result != null) setState(() => _satisfaction = result);
+    _satisfactionRoute = route;
+    final result = await navigator.push(route);
+    if (!mounted || _satisfactionRoute != route) return;
+    _satisfactionRoute = null;
+    if (result != null) {
+      setState(() => _satisfactions[id] = result);
+    } else if (_visibleSatisfaction(id)?.status == 'pending') {
+      // User dismissed via the scrim, back or a drag (not a thread switch).
+      try {
+        await _client.skipSatisfaction(conversationId: id);
+      } on HermesLiveChatException catch (error) {
+        if (mounted && id == _inviteThreadId) _handleError(error);
+      }
+    }
+    if (mounted) _maybeAutoOpenSatisfaction();
   }
+
+  String? get _inviteThreadId => _client.currentConversationId ?? _displayedConversationId ?? _restoredInviteId;
 
   // 仅 pending 且未过期时自动弹出；每个会话每个页面周期只自动弹一次。
   void _maybeAutoOpenSatisfaction() {
-    final id = _satisfactionConversationId;
-    final sat = _satisfaction;
-    if (id == null || id.isEmpty || sat == null) return;
-    if (sat.status != 'pending' || _satisfactionExpired(sat)) return;
-    if (!_satisfactionAutoShown.add(id)) return;
+    final id = _inviteThreadId;
+    if (id == null || _satisfactionRoute != null || _satisfactionAutoShown.contains(id) ||
+        _visibleSatisfaction(id)?.status != 'pending') {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _openSatisfaction();
+      if (!mounted || _inviteThreadId != id || _satisfactionRoute != null ||
+          _visibleSatisfaction(id)?.status != 'pending' || !_satisfactionAutoShown.add(id)) {
+        return;
+      }
+      _openSatisfaction(id);
     });
   }
 
@@ -734,8 +834,6 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
   final remark = TextEditingController();
   bool submitting = false;
   String? error;
-  // 手势/遮罩关闭必须与 × 一致触发 skip，不能停留在 pending。
-  bool settled = false;
 
   @override
   void initState() {
@@ -750,13 +848,6 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
   void dispose() {
     remark.dispose();
     super.dispose();
-  }
-
-  // 未完成提交/跳过就被关掉时，按暂不评价处理。
-  void _skipOnDismiss() {
-    if (settled) return;
-    settled = true;
-    unawaited(widget.client.skipSatisfaction(conversationId: widget.conversationId).catchError((Object _) => widget.satisfaction));
   }
 
   Future<void> _submit() async {
@@ -799,8 +890,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
         rating: rating,
         remark: text.isEmpty ? null : text,
       );
-      if (!mounted) return;
-      settled = true;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       Navigator.pop(context, result);
     } on HermesLiveChatException catch (exception) {
       if (!mounted) return;
@@ -812,14 +902,17 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
   }
 
   Future<void> _skip() async {
+    if (widget.satisfaction.status == 'skipped') {
+      Navigator.pop(context, widget.satisfaction);
+      return;
+    }
     setState(() {
       submitting = true;
       error = null;
     });
     try {
       final result = await widget.client.skipSatisfaction(conversationId: widget.conversationId);
-      if (!mounted) return;
-      settled = true;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       Navigator.pop(context, result);
     } on HermesLiveChatException catch (exception) {
       if (!mounted) return;
@@ -839,10 +932,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final ratingLabels = (ratingItem?['labels'] as Map?)?.map((key, value) => MapEntry('$key', '$value')) ?? const <String, String>{};
     return PopScope(
-      canPop: true,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) _skipOnDismiss();
-      },
+      canPop: !submitting,
       child: Padding(
       padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
       child: SingleChildScrollView(
@@ -1401,7 +1491,7 @@ class _ButtonTypingDots extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: 22,
+      width: 24,
       height: 18,
       child: Center(
         child: icon == null

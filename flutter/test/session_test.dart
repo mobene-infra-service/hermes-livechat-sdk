@@ -1,12 +1,14 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart' show MaterialApp, SizedBox, TextField;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_livechat/hermes_livechat.dart';
 import 'package:hermes_livechat/src/internal/api_client.dart';
 import 'package:hermes_livechat/src/internal/realtime.dart';
 import 'package:hermes_livechat/src/internal/session.dart';
 import 'package:hermes_livechat/src/internal/storage.dart';
-import 'package:hermes_livechat/src/models.dart' show SendMessageResult;
+import 'package:hermes_livechat/src/models.dart'
+    show ConversationSatisfaction, SatisfactionFormConfig, SendMessageResult;
 
 /// In-memory [SessionStore] that never touches platform secure storage.
 class _MemoryStore extends SessionStore {
@@ -82,6 +84,26 @@ class _FakeApi extends ApiClient {
   List<Conversation> conversations = const [];
   List<Message> listedMessages = const [];
   final sentConversationIds = <String?>[];
+  final satisfactionActions = <String>[];
+  final readIds = <String>[];
+
+  @override
+  Future<void> markRead({required String visitorToken, required String messageId}) async {
+    readIds.add(messageId);
+  }
+
+  @override
+  Future<ConversationSatisfaction> skipSatisfaction({required String visitorToken, required String conversationId}) async {
+    satisfactionActions.add('skip:$conversationId');
+    return _rating(conversationId, 'skipped');
+  }
+
+  @override
+  Future<ConversationSatisfaction> submitSatisfaction({required String visitorToken, required String conversationId,
+    bool? solved, int? rating, String? remark,}) async {
+    satisfactionActions.add('submit:$conversationId');
+    return _rating(conversationId, 'evaluated');
+  }
 
   @override
   Future<Map<String, Object?>> init({
@@ -147,8 +169,53 @@ class _FakeApi extends ApiClient {
     String? cursor,
     int limit = 80,
   }) async {
-    return listedMessages;
+    return listedMessages.where((item) => item.conversationId == conversationId).toList();
   }
+}
+
+ConversationSatisfaction _rating(String id, String status) => ConversationSatisfaction(
+  status: status,
+  formConfig: SatisfactionFormConfig(modalTitle: 'Review $id', thankYouText: 'Thanks for rating $id',
+    ratingItem: const {'enabled': true, 'default_select': 'five_stars'},),
+  rating: status == 'evaluated' ? 5 : null,
+);
+
+Conversation _thread(String id, {String? ratingStatus}) => Conversation(
+  uuid: id, status: ratingStatus == null ? 'assigned' : 'closed', channelType: 'app', channelId: 'app_xxx',
+  satisfaction: ratingStatus == null ? null : _rating(id, ratingStatus),
+);
+
+// Exercise the real Session for both the local action echo and transport echo;
+// only the network/storage boundaries are faked.
+class _PageClient extends Fake implements HermesLiveChat {
+  _PageClient(this.session);
+  final Session session;
+  @override
+  String? get currentConversationId => session.currentConversationId;
+  @override
+  Stream<HermesLiveChatEvent> get events => session.events;
+  @override
+  Future<VisitorSession> startSession(VisitorIdentity identity) => session.startSession(identity);
+  @override
+  Future<List<Conversation>> conversations() => session.conversations();
+  @override
+  Future<List<Message>> history({required String conversationId, String? afterId, int limit = 80}) =>
+      session.history(conversationId: conversationId, afterId: afterId, limit: limit);
+  @override
+  Future<List<Message>> conversationMessages({required String conversationId, String? afterId, int limit = 80}) =>
+      session.conversationMessages(conversationId: conversationId, afterId: afterId, limit: limit);
+  @override
+  Future<void> markRead({required String messageId, required String conversationId}) =>
+      session.markRead(messageId: messageId, conversationId: conversationId);
+  @override
+  Future<List<Message>> sendTextMessages(String text, {String? conversationId}) =>
+      session.sendTextMessages(text, conversationId: conversationId);
+  @override
+  Future<ConversationSatisfaction> skipSatisfaction({required String conversationId}) =>
+      session.skipSatisfaction(conversationId: conversationId);
+  @override
+  Future<ConversationSatisfaction> submitSatisfaction({required String conversationId, bool? solved, int? rating, String? remark}) =>
+      session.submitSatisfaction(conversationId: conversationId, solved: solved, rating: rating, remark: remark);
 }
 
 HermesLiveChatConfig _baseConfig() => HermesLiveChatConfig(
@@ -534,6 +601,116 @@ void main() {
       expect(api.sentConversationIds, ['conv_1']);
 
       await session.destroy();
+    });
+  });
+
+  group('Historical satisfaction on the chat page', () {
+    late Session session;
+    late _FakeApi api;
+    late _FakeTransport transport;
+    late _MemoryStore store;
+
+    Future<void> open(WidgetTester tester, List<Conversation> conversations) async {
+      final config = _baseConfig();
+      api = _FakeApi(config)
+        ..tokenExp = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600
+        ..responseConversationId = 'B'
+        ..conversations = conversations
+        ..listedMessages = [
+          if (conversations.any((item) => item.uuid == 'A' && item.status == 'closed'))
+            const Message(uuid: 'close-a', conversationId: 'A', clientMsgId: 'close-a', senderType: 'system',
+                senderId: 'system', contentType: 'close', content: {'text': 'A ended'}, createdAt: 10,),
+          const Message(uuid: 'first-b', conversationId: 'B', clientMsgId: 'first-b', senderType: 'visitor',
+              senderId: 'visitor', contentType: 'text', content: {'text': 'B before'}, createdAt: 20,),
+        ];
+      transport = _FakeTransport();
+      store = _MemoryStore();
+      session = Session(config: config, api: api, transport: transport, store: store);
+      await tester.pumpWidget(MaterialApp(home: HermesLiveChatPage(
+        client: _PageClient(session), identity: const VisitorIdentity(customerId: 'visitor'),
+        welcome: '', startSessionOnOpen: true,
+      ),),);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> close(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      // Stream teardown must run on the real event loop, not the widget test clock.
+      await tester.runAsync(session.destroy);
+    }
+
+    void publish(Conversation conversation) => transport.emit(Publication(
+      type: 'livechat.conversation.updated', conversation: conversation,
+    ),);
+
+    testWidgets('skip and submit update only A, including read receipts and realtime echoes', (tester) async {
+      await open(tester, [_thread('B'), _thread('A', ratingStatus: 'pending')]);
+      try {
+        final historyToggle = find.text('查看更早消息');
+        if (historyToggle.evaluate().isNotEmpty) {
+          await tester.tap(historyToggle);
+          await tester.pumpAndSettle();
+        }
+        expect(api.readIds, contains('close-a'));
+        expect(find.text('Review A'), findsNothing);
+
+        for (final status in ['skipped', 'evaluated']) {
+          await tester.tap(find.text('Rate this service'));
+          await tester.pumpAndSettle();
+          expect(find.text('Review A'), findsOneWidget);
+          await tester.tap(find.text(status == 'skipped' ? 'Not now' : 'Submit'));
+          await tester.pumpAndSettle();
+          publish(_thread('A', ratingStatus: status));
+          await tester.pumpAndSettle();
+
+          final card = find.text(status == 'skipped' ? 'Rate this service' : 'Thanks for rating A');
+          expect(tester.getCenter(card).dy, lessThan(tester.getCenter(find.text('B before')).dy));
+          expect(find.text('Review A'), findsNothing);
+          expect(find.text('已连接'), findsOneWidget);
+          expect(tester.widget<TextField>(find.byType(TextField)).enabled, isTrue);
+          expect(session.currentConversationId, 'B');
+          expect(store._stored?.lastConversationId, 'B');
+          await tester.enterText(find.byType(TextField), 'B after $status');
+          await tester.tap(find.byTooltip('发送'));
+          await tester.pumpAndSettle();
+          expect(api.sentConversationIds.last, 'B');
+          expect(find.text('B after $status'), findsOneWidget);
+        }
+        expect(api.satisfactionActions, ['skip:A', 'submit:A']);
+
+        publish(_thread('B', ratingStatus: 'pending'));
+        await tester.pumpAndSettle();
+        expect(find.text('Review B'), findsOneWidget);
+        publish(_thread('A', ratingStatus: 'evaluated'));
+        await tester.pumpAndSettle();
+        expect(find.text('Review B'), findsOneWidget);
+        await tester.tap(find.text('Not now'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+        expect(store._stored?.lastConversationId, isNull);
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('switching to B cancels a queued or visible A invitation without skipping either', (tester) async {
+      await open(tester, [_thread('A')]);
+      try {
+        publish(_thread('A', ratingStatus: 'pending'));
+        publish(_thread('B'));
+        await tester.pumpAndSettle();
+        expect(find.text('Review A'), findsNothing);
+        publish(_thread('B', ratingStatus: 'pending'));
+        await tester.pumpAndSettle();
+        expect(find.text('Review B'), findsOneWidget);
+        publish(_thread('C'));
+        await tester.pumpAndSettle();
+        expect(find.text('Review B'), findsNothing);
+        expect(api.satisfactionActions, isEmpty);
+        expect(tester.widget<TextField>(find.byType(TextField)).enabled, isTrue);
+      } finally {
+        await close(tester);
+      }
     });
   });
 
