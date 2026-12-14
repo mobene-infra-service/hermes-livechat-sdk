@@ -15,7 +15,7 @@ enum ConnectionDotTone {
 
 /// 连接状态展示规则（纯函数）。
 ///
-/// 输入实时连接态，输出头部状态点的色调与中文文案，供自定义 header 绑定。
+/// 输入实时连接态，输出头部状态点的色调与当前聊天页的文案。
 enum ConnectionStatusPresenter {
     /// 连接态 → 状态点色调。
     ///
@@ -33,17 +33,16 @@ enum ConnectionStatusPresenter {
         }
     }
 
-    /// 连接态 → 头部状态文案（中文）。
-    static func label(for state: LiveChatConnectionState) -> String {
+    static func label(for state: LiveChatConnectionState, strings: ChatStrings) -> String {
         switch state {
         case .connected:
-            return "在线"
+            return strings.online
         case .connecting:
-            return "连接中"
+            return strings.connecting
         case .idle:
-            return "未连接"
+            return strings.idle
         case .disconnected:
-            return "连接已断开"
+            return strings.disconnected
         }
     }
 }

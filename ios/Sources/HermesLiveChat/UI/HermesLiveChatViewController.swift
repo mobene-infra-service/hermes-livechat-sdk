@@ -5,7 +5,7 @@ public final class HermesLiveChatLauncher {
     public static func present(
         from viewController: UIViewController,
         identity: VisitorIdentity,
-        title: String = "在线客服",
+        title: String? = nil,
         locale: String? = nil,
         startSessionOnOpen: Bool = false
     ) {
@@ -22,7 +22,7 @@ public final class HermesLiveChatLauncher {
 
 public final class HermesLiveChatViewController: UIViewController {
     private let identity: VisitorIdentity
-    private let locale: String?
+    private let strings: ChatStrings
     private let startSessionOnOpen: Bool
     private let scroll = UIScrollView()
     private let stack = UIStackView()
@@ -90,15 +90,18 @@ public final class HermesLiveChatViewController: UIViewController {
 
     public init(
         identity: VisitorIdentity,
-        title: String = "在线客服",
+        title: String? = nil,
         locale: String? = nil,
         startSessionOnOpen: Bool = false
     ) {
-        self.identity = identity
-        self.locale = locale
+        let strings = ChatStrings.resolve(locale: locale, identityLocale: identity.locale)
+        self.strings = strings
+        var visitor = identity
+        visitor.locale = strings.locale
+        self.identity = visitor
         self.startSessionOnOpen = startSessionOnOpen
         super.init(nibName: nil, bundle: nil)
-        self.title = title
+        self.title = title ?? strings.title
     }
 
     @available(*, unavailable)
@@ -194,7 +197,7 @@ public final class HermesLiveChatViewController: UIViewController {
     /// 把实时连接态映射到 header 状态点颜色 + 文案（规则来自纯函数 [ConnectionStatusPresenter]）。
     private func updateConnectionStatus(_ state: LiveChatConnectionState) {
         headerStatusDot.backgroundColor = Palette.color(for: ConnectionStatusPresenter.tone(for: state))
-        headerStatusLabel.text = ConnectionStatusPresenter.label(for: state)
+        headerStatusLabel.text = ConnectionStatusPresenter.label(for: state, strings: strings)
     }
 
     private func configureScroll() {
@@ -213,7 +216,7 @@ public final class HermesLiveChatViewController: UIViewController {
     }
 
     private func configureComposer() {
-        input.placeholder = "输入消息"
+        input.placeholder = strings.typeMessage
         input.borderStyle = .roundedRect
         input.returnKeyType = .send
         input.delegate = self
@@ -223,7 +226,7 @@ public final class HermesLiveChatViewController: UIViewController {
         // 附件按钮：圆形、透明底、弱色图标（与 widget 一致）。
         attachButton.setImage(UIImage(systemName: "photo"), for: .normal)
         attachButton.tintColor = Palette.textMuted
-        attachButton.accessibilityLabel = "发送图片"
+        attachButton.accessibilityLabel = strings.sendImage
         attachButton.addTarget(self, action: #selector(attachTapped), for: .touchUpInside)
         attachButton.widthAnchor.constraint(equalToConstant: 40).isActive = true
         attachButton.heightAnchor.constraint(equalToConstant: 40).isActive = true
@@ -234,7 +237,6 @@ public final class HermesLiveChatViewController: UIViewController {
         sendButton.backgroundColor = Palette.primary
         sendButton.layer.cornerRadius = 20
         sendButton.layer.masksToBounds = true
-        sendButton.accessibilityLabel = "发送"
         sendButton.addTarget(self, action: #selector(sendTapped), for: .touchUpInside)
         sendButton.widthAnchor.constraint(equalToConstant: 40).isActive = true
         sendButton.heightAnchor.constraint(equalToConstant: 40).isActive = true
@@ -264,7 +266,6 @@ public final class HermesLiveChatViewController: UIViewController {
     }
 
     private func configureLoading() {
-        loadingLabel.text = "正在加载..."
         loadingLabel.font = .preferredFont(forTextStyle: .subheadline)
         loadingLabel.textColor = Palette.textSecondary
         loadingLabel.adjustsFontForContentSizeCategory = true
@@ -314,7 +315,7 @@ public final class HermesLiveChatViewController: UIViewController {
     }
 
     private func loadInitialState() async {
-        await MainActor.run { setLoading("正在加载会话...") }
+        await MainActor.run { setLoading(strings.loadingConversation) }
         if startSessionOnOpen {
             _ = await ensureSession()
         }
@@ -382,7 +383,7 @@ public final class HermesLiveChatViewController: UIViewController {
                         }
                         if conversation.status == "closed" { started = false }
                     case .error(let error):
-                        if let message = Self.userVisibleErrorMessage(error) {
+                        if let message = userVisibleErrorMessage(error) {
                             showErrorOnce(message)
                         }
                     default:
@@ -395,7 +396,7 @@ public final class HermesLiveChatViewController: UIViewController {
 
     private func loadWelcome() async {
         do {
-            let welcome = try await HermesLiveChat.shared.prefetchWelcome(locale: locale)
+            let welcome = try await HermesLiveChat.shared.prefetchWelcome(locale: strings.locale)
             if !welcome.isEmpty {
                 await MainActor.run {
                     clearErrorBanner()
@@ -403,7 +404,7 @@ public final class HermesLiveChatViewController: UIViewController {
                 }
             }
         } catch {
-            await MainActor.run { showError("加载欢迎语失败") }
+            await MainActor.run { showError(strings.welcomeFailed) }
         }
     }
 
@@ -441,7 +442,7 @@ public final class HermesLiveChatViewController: UIViewController {
             }
             return true
         } catch {
-            await MainActor.run { handleError(error, fallback: "初始化会话失败") }
+            await MainActor.run { handleError(error, fallback: strings.sessionFailed) }
             return false
         }
     }
@@ -498,7 +499,7 @@ public final class HermesLiveChatViewController: UIViewController {
                         removePendingBubble()
                     }
                     input.text = text
-                    handleError(error, fallback: "发送失败")
+                    handleError(error, fallback: strings.sendFailed)
                 }
             }
         }
@@ -516,11 +517,11 @@ public final class HermesLiveChatViewController: UIViewController {
     private func sendImage(_ image: UIImage) {
         guard !isUploadingImage && !sessionBlocked else { return }
         guard let data = image.jpegData(compressionQuality: 0.88) else {
-            showError("读取图片失败")
+            showError(strings.imageReadFailed)
             return
         }
         guard data.count > 0, data.count <= Self.maxImageBytes else {
-            showError("图片不能超过 10MB")
+            showError(strings.imageTooLarge)
             return
         }
         isUploadingImage = true
@@ -542,7 +543,7 @@ public final class HermesLiveChatViewController: UIViewController {
                     messages.forEach { addMessage($0) }
                 }
             } catch {
-                await MainActor.run { handleError(error, fallback: "图片发送失败") }
+                await MainActor.run { handleError(error, fallback: strings.imageSendFailed) }
             }
         }
     }
@@ -571,7 +572,7 @@ public final class HermesLiveChatViewController: UIViewController {
         // 圆形图标按钮：用底色透明度表达可用 / 不可用，替代原文字态。
         sendButton.backgroundColor = canSend ? Palette.primary : Palette.primary.withAlphaComponent(0.4)
         // 会话不可用时给出无障碍提示，文案不再占用按钮本身。
-        sendButton.accessibilityLabel = sessionBlocked ? "会话不可用" : "发送"
+        sendButton.accessibilityLabel = sessionBlocked ? strings.sessionUnavailable : strings.send
     }
 
     @objc private func inputChanged() {
@@ -587,16 +588,15 @@ public final class HermesLiveChatViewController: UIViewController {
         if let livechatError = error as? HermesLiveChatException,
            livechatError.error == .appInitTokenInvalid || livechatError.error == .appInitTokenExpired {
             guard !sessionBlocked else { return }
-            blockSession(livechatError.message ?? "App 身份 token 无效，请刷新身份后重试")
+            blockSession(strings.identityInvalid)
             return
         }
         guard !sessionBlocked else { return }
-        showError((error as? HermesLiveChatException)?.message ?? fallback)
+        showError((error as? HermesLiveChatException).flatMap(userVisibleErrorMessage) ?? fallback)
     }
 
     private func showError(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        errorBanner.text = "  \(trimmed.isEmpty ? "操作失败，请稍后重试" : trimmed)  "
+        errorBanner.text = "  \(text)  "
         errorBanner.isHidden = false
     }
 
@@ -621,16 +621,16 @@ public final class HermesLiveChatViewController: UIViewController {
         started = false
     }
 
-    private static func userVisibleErrorMessage(_ error: HermesLiveChatException) -> String? {
+    private func userVisibleErrorMessage(_ error: HermesLiveChatException) -> String? {
         switch error.error {
         case .network:
             return nil
         case .realtimeProviderUnavailable:
-            return "连接暂时异常，请稍后再试。"
+            return strings.connectionFailed
         case .realtimeConnectUnauthorized, .tokenInvalid, .tokenExpired:
-            return "会话已过期，请重新进入客服。"
+            return strings.sessionExpired
         case .notConfigured:
-            return "客服暂不可用，请稍后再试。"
+            return strings.chatUnavailable
         default:
             return nil
         }
@@ -705,7 +705,7 @@ public final class HermesLiveChatViewController: UIViewController {
             stack.removeArrangedSubview(toggle)
             stack.insertArrangedSubview(toggle, at: 0)
         }
-        toggle.setTitle(historyLoading ? "正在加载更早消息..." : "查看更早消息", for: .normal)
+        toggle.setTitle(historyLoading ? strings.loadingHistory : strings.viewHistory, for: .normal)
         toggle.isEnabled = !historyLoading
     }
 
@@ -737,7 +737,7 @@ public final class HermesLiveChatViewController: UIViewController {
                 prependHistory(loaded)
             }
         } catch {
-            await MainActor.run { handleError(error, fallback: "加载更早消息失败") }
+            await MainActor.run { handleError(error, fallback: strings.historyFailed) }
         }
         historyLoading = false
         await MainActor.run { refreshHistoryToggle() }
@@ -887,7 +887,7 @@ public final class HermesLiveChatViewController: UIViewController {
             existing.update(value)
             return
         }
-        let card = SatisfactionCardView(value: value)
+        let card = SatisfactionCardView(value: value, strings: strings)
         card.onOpen = { [weak self] in self?.presentSatisfaction(for: conversationId) }
         satisfactionCards[conversationId] = card
         // 接待方案可以不配置结束语；此时没有 close 气泡，卡片追加到消息流末尾，
@@ -920,6 +920,7 @@ public final class HermesLiveChatViewController: UIViewController {
         satisfactionConversationId = conversationId
         let sheet = SatisfactionSheetViewController(
             value: value,
+            strings: strings,
             submit: { solved, rating, remark in
                 let result = try await HermesLiveChat.shared.submitSatisfaction(conversationId: conversationId, solved: solved, rating: rating, remark: remark)
                 await MainActor.run { self.satisfactionByConversation[conversationId] = result; self.updateSatisfactionCard(for: conversationId); self.satisfactionModal = nil }

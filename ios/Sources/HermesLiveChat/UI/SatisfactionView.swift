@@ -1,12 +1,47 @@
 import UIKit
 
+/// Trim only to detect blanks: a configured label belongs to the plan, not the SDK.
+struct SatisfactionDisplay {
+    let config: SatisfactionFormConfig?
+    let strings: ChatStrings
+
+    private func configured(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    var modalTitle: String { configured(config?.modalTitle) ?? strings.modalTitle }
+    var submitTitle: String { configured(config?.submitButtonText) ?? strings.submit }
+    var thanks: String { configured(config?.thankYouText) ?? strings.thanks }
+    var solvedPrompt: String { configured(config?.solvedItem?.prompt) ?? strings.solvedPrompt }
+
+    func solvedLabel(_ solved: Bool) -> String {
+        let item = config?.solvedItem
+        return solved ? configured(item?.solvedLabel) ?? strings.solved : configured(item?.unsolvedLabel) ?? strings.notSolved
+    }
+
+    func ratingLabel(_ rating: Int?, resultLabel: String? = nil) -> String {
+        guard let rating else { return strings.tapToRate }
+        return configured(resultLabel) ?? configured(config?.ratingItem?.labels[String(rating)])
+            ?? String(rating) + (rating == 1 ? strings.starSuffix : strings.starsSuffix)
+    }
+
+    func remarkPrompt(required: Bool) -> String {
+        let prompt = configured(config?.remarkItem?.placeholder) ?? strings.remarkPlaceholder
+        return prompt + (required ? strings.requiredSuffix : "")
+    }
+}
+
 final class SatisfactionCardView: UIView {
     var onOpen: (() -> Void)?
     private let title = UILabel()
     private let detail = UILabel()
     private let button = UIButton(type: .system)
 
-    init(value: ConversationSatisfaction) {
+    private let strings: ChatStrings
+
+    init(value: ConversationSatisfaction, strings: ChatStrings) {
+        self.strings = strings
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = UIColor.secondarySystemBackground
@@ -34,22 +69,25 @@ final class SatisfactionCardView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(_ value: ConversationSatisfaction) {
+        isHidden = value.status == "not_invited"
+        guard !isHidden else { return }
         if value.status == "evaluated" {
-            let thanks = value.formConfig?.thankYouText ?? ""
-            title.text = thanks.isEmpty ? "Thank you for your feedback!" : thanks
+            let display = SatisfactionDisplay(config: value.formConfig, strings: strings)
+            title.text = display.thanks
             var parts: [String] = []
-            if let solved = value.solved { parts.append(solved ? "Solved" : "Not solved") }
-            if let rating = value.rating { parts.append(String(repeating: "★", count: max(0, min(5, rating)))) }
+            if let solved = value.solved { parts.append(display.solvedLabel(solved)) }
+            if let rating = value.rating {
+                let stars = String(repeating: "★", count: max(0, min(5, rating)))
+                parts.append(stars + " " + display.ratingLabel(rating, resultLabel: value.ratingLabel))
+            }
             if let remark = value.remark, !remark.isEmpty { parts.append("“\(remark)”") }
             detail.text = parts.joined(separator: " · "); button.isHidden = true
         } else if value.status == "expired" || ((value.status == "pending" || value.status == "skipped") && !value.isPendingAndValid) {
-            title.text = "Rating expired"; detail.text = nil; button.isHidden = true
-        } else if value.status == "not_invited" {
-            isHidden = true
-            return
+            title.text = strings.ratingExpired; detail.text = nil; button.isHidden = true
         } else {
             // 流内卡片标题按需求固定为“评价本次服务”，不复用弹窗标题。
-            title.text = "Rate this service"; detail.text = nil; button.setTitle("Rate now", for: .normal); button.isHidden = false
+            title.text = strings.rateService; detail.text = nil
+            button.setTitle(strings.rateNow, for: .normal); button.isHidden = false
         }
         accessibilityLabel = title.text
     }
@@ -58,7 +96,8 @@ final class SatisfactionCardView: UIView {
 }
 
 final class SatisfactionSheetViewController: UIViewController, UITextViewDelegate {
-    private let config: SatisfactionFormConfig
+    private let display: SatisfactionDisplay
+    private var config: SatisfactionFormConfig? { display.config }
     private let remarkLimit = 500
     private let submit: (Bool?, Int?, String?) async throws -> ConversationSatisfaction
     private let skip: () async -> Void
@@ -80,8 +119,13 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
     private var canSwipeToClose = false
     private var loading = false
 
-    init(value: ConversationSatisfaction, submit: @escaping (Bool?, Int?, String?) async throws -> ConversationSatisfaction, skip: @escaping () async -> Void) {
-        config = value.formConfig ?? SatisfactionFormConfig()
+    init(
+        value: ConversationSatisfaction,
+        strings: ChatStrings,
+        submit: @escaping (Bool?, Int?, String?) async throws -> ConversationSatisfaction,
+        skip: @escaping () async -> Void
+    ) {
+        display = SatisfactionDisplay(config: value.formConfig, strings: strings)
         self.submit = submit
         self.skip = skip
         super.init(nibName: nil, bundle: nil)
@@ -151,7 +195,7 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
 
     private func makeHeader() -> UIStackView {
         let title = UILabel()
-        title.text = config.modalTitle
+        title.text = display.modalTitle
         title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.textColor = Palette.textPrimary
         title.numberOfLines = 0
@@ -159,7 +203,7 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         let close = UIButton(type: .system)
         close.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14)), for: .normal)
         close.tintColor = Palette.textMuted
-        close.accessibilityLabel = "Close"
+        close.accessibilityLabel = display.strings.close
         close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         close.widthAnchor.constraint(equalToConstant: 44).isActive = true
         close.heightAnchor.constraint(equalToConstant: 44).isActive = true
@@ -182,18 +226,18 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         content.spacing = 14
         content.isLayoutMarginsRelativeArrangement = true
         content.directionalLayoutMargins = .init(top: 14, leading: 16, bottom: 16, trailing: 16)
-        if let item = config.solvedItem, item.enabled {
+        if let item = config?.solvedItem, item.enabled {
             addSolvedChoices(item)
         }
-        if let item = config.ratingItem, item.enabled {
-            if config.solvedItem?.enabled == true {
+        if let item = config?.ratingItem, item.enabled {
+            if config?.solvedItem?.enabled == true {
                 let line = separator()
                 content.addArrangedSubview(line)
                 content.setCustomSpacing(8, after: line)
             }
             addStars(item)
         }
-        if config.remarkItem?.enabled == true {
+        if config?.remarkItem?.enabled == true {
             addRemark()
         }
 
@@ -205,7 +249,7 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         content.addArrangedSubview(errorLabel)
 
         var style = UIButton.Configuration.filled()
-        style.title = config.submitButtonText
+        style.title = display.submitTitle
         style.titleLineBreakMode = .byCharWrapping
         style.cornerStyle = .capsule
         style.baseBackgroundColor = Palette.primary
@@ -237,13 +281,13 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         prompt.textAlignment = .center
         prompt.numberOfLines = 0
         let text = NSMutableAttributedString(string: item.required ? "* " : "", attributes: [.foregroundColor: Palette.errorText])
-        text.append(NSAttributedString(string: item.prompt))
+        text.append(NSAttributedString(string: display.solvedPrompt))
         prompt.attributedText = text
         content.addArrangedSubview(prompt)
         content.setCustomSpacing(6, after: prompt)
 
-        let yes = optionButton(item.solvedLabel, solved: true)
-        let no = optionButton(item.unsolvedLabel, solved: false)
+        let yes = optionButton(display.solvedLabel(true), solved: true)
+        let no = optionButton(display.solvedLabel(false), solved: false)
         solvedTrueButton = yes
         solvedFalseButton = no
         addCenteredRow([yes, no], spacing: 12, bottomSpacing: 9)
@@ -292,7 +336,7 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
             let button = UIButton(type: .system)
             button.tag = index
             button.setImage(star, for: .normal)
-            button.accessibilityLabel = item.labels[String(index)] ?? "\(index) stars"
+            button.accessibilityLabel = display.ratingLabel(index)
             button.addTarget(self, action: #selector(ratingTapped(_:)), for: .touchUpInside)
             starButtons.append(button)
         }
@@ -321,7 +365,7 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
             button.tintColor = filled ? Palette.statusConnecting : Palette.textMuted.withAlphaComponent(0.45)
             button.accessibilityTraits = selectedRating == button.tag ? [.button, .selected] : .button
         }
-        ratingLabel.text = selectedRating.map { config.ratingItem?.labels[String($0)] ?? "\($0) stars" } ?? "Tap a star to rate"
+        ratingLabel.text = display.ratingLabel(selectedRating)
     }
 
     private func addRemark() {
@@ -364,13 +408,13 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
     }
 
     private var remarkRequired: Bool {
-        guard let item = config.remarkItem, item.enabled else { return false }
+        guard let item = config?.remarkItem, item.enabled else { return false }
         return item.required || (item.requireOnLowRating && selectedRating.map { item.requiredRatingLevels.contains($0) } == true)
     }
 
     private func updateRemarkPrompt() {
-        guard let item = config.remarkItem, item.enabled else { return }
-        placeholder.text = item.placeholder + (remarkRequired ? " (required)" : "")
+        guard config?.remarkItem?.enabled == true else { return }
+        placeholder.text = display.remarkPrompt(required: remarkRequired)
         remark.accessibilityLabel = placeholder.text
     }
 
@@ -396,16 +440,18 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         guard !loading else { return }
         remark.resignFirstResponder()
         let text = remark.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let item = config.solvedItem, item.enabled, item.required, selectedSolved == nil {
-            return showError("Please select whether your issue was resolved")
+        if let item = config?.solvedItem, item.enabled, item.required, selectedSolved == nil {
+            return showError(display.strings.solvedRequired)
         }
-        if let item = config.ratingItem, item.enabled, item.required, selectedRating == nil {
-            return showError("Please select a rating")
+        if let item = config?.ratingItem, item.enabled, item.required, selectedRating == nil {
+            return showError(display.strings.ratingRequired)
         }
         if remarkRequired && text.isEmpty {
-            return showError(config.remarkItem?.required == true ? "Please enter your feedback" : "Please tell us why you chose this rating")
+            return showError(config?.remarkItem?.required == true ? display.strings.remarkRequired : display.strings.ratingRemarkRequired)
         }
         loading = true
+        submitButton.isEnabled = false
+        submitButton.configuration?.title = display.strings.submitting
         errorLabel.isHidden = true
         Task { [selectedSolved, selectedRating] in
             do {
@@ -413,7 +459,10 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
                 dismiss(animated: true)
             } catch {
                 loading = false
-                showError((error as? HermesLiveChatException)?.message ?? "Unable to submit rating")
+                submitButton.isEnabled = true
+                submitButton.configuration?.title = display.submitTitle
+                let expired = (error as? HermesLiveChatException)?.error == .satisfactionExpired
+                showError(expired ? display.strings.ratingExpired : display.strings.submitFailed)
             }
         }
     }

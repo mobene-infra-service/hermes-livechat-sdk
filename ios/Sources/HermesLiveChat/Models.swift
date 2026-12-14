@@ -95,14 +95,35 @@ internal extension ConversationSatisfaction {
 
 internal extension SatisfactionFormConfig {
     static func from(_ json: [String: Any]) -> SatisfactionFormConfig {
-        SatisfactionFormConfig(modalTitle: json["modal_title"] as? String ?? "Rate this conversation", solvedItem: (json["solved_item"] as? [String: Any]).map(SatisfactionSolvedItem.from), ratingItem: (json["rating_item"] as? [String: Any]).map(SatisfactionRatingItem.from), remarkItem: (json["remark_item"] as? [String: Any]).map(SatisfactionRemarkItem.from), submitButtonText: json["submit_button_text"] as? String ?? "Submit", thankYouText: json["thank_you_text"] as? String ?? "Thank you for your feedback!")
+        // Missing wire copy must stay distinguishable from explicitly configured English text.
+        SatisfactionFormConfig(
+            modalTitle: json["modal_title"] as? String ?? "",
+            solvedItem: (json["solved_item"] as? [String: Any]).map(SatisfactionSolvedItem.from),
+            ratingItem: (json["rating_item"] as? [String: Any]).map(SatisfactionRatingItem.from),
+            remarkItem: (json["remark_item"] as? [String: Any]).map(SatisfactionRemarkItem.from),
+            submitButtonText: json["submit_button_text"] as? String ?? "",
+            thankYouText: json["thank_you_text"] as? String ?? ""
+        )
     }
 }
 private extension SatisfactionSolvedItem {
-    static func from(_ j: [String: Any]) -> SatisfactionSolvedItem { SatisfactionSolvedItem(enabled: j["enabled"] as? Bool ?? false, prompt: j["prompt"] as? String ?? "", solvedLabel: j["solved_label"] as? String ?? "Solved", unsolvedLabel: j["unsolved_label"] as? String ?? "Not solved", required: j["required"] as? Bool ?? false) }
+    static func from(_ j: [String: Any]) -> SatisfactionSolvedItem {
+        SatisfactionSolvedItem(
+            enabled: j["enabled"] as? Bool ?? false, prompt: j["prompt"] as? String ?? "",
+            solvedLabel: j["solved_label"] as? String ?? "", unsolvedLabel: j["unsolved_label"] as? String ?? "",
+            required: j["required"] as? Bool ?? false
+        )
+    }
 }
 private extension SatisfactionRatingItem {
-    static func from(_ j: [String: Any]) -> SatisfactionRatingItem { SatisfactionRatingItem(enabled: j["enabled"] as? Bool ?? false, labels: j["labels"] as? [String: String] ?? [:], defaultSelect: j["default_select"] as? String ?? "none", required: j["required"] as? Bool ?? false) }
+    static func from(_ j: [String: Any]) -> SatisfactionRatingItem {
+        var labels: [String: String] = [:]
+        for (key, value) in j["labels"] as? [String: Any] ?? [:] {
+            labels[key] = value as? String
+        }
+        return SatisfactionRatingItem(enabled: j["enabled"] as? Bool ?? false, labels: labels,
+                                      defaultSelect: j["default_select"] as? String ?? "none", required: j["required"] as? Bool ?? false)
+    }
 }
 private extension SatisfactionRemarkItem {
     static func from(_ j: [String: Any]) -> SatisfactionRemarkItem {

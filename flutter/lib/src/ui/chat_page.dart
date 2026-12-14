@@ -11,24 +11,27 @@ import '../errors.dart';
 import '../internal/message_content.dart';
 import '../models.dart';
 import '../public_types.dart';
+import 'chat_strings.dart';
 import 'chat_theme.dart';
 
 class HermesLiveChatLauncher extends StatelessWidget {
   const HermesLiveChatLauncher({
     super.key,
     required this.identity,
-    this.title = '在线客服',
+    String? title,
     this.locale,
-    this.label = '联系客服',
+    String? label,
     this.icon = const Icon(Icons.support_agent),
     this.startSessionOnOpen = false,
     this.onError,
-  });
+  }) : _title = title, _label = label;
 
   final VisitorIdentity identity;
-  final String title;
+  final String? _title;
+  String get title => _title ?? ChatStrings.resolve(locale, identity.locale).title;
   final String? locale;
-  final String label;
+  final String? _label;
+  String get label => _label ?? ChatStrings.resolve(locale, identity.locale).launcher;
   final Widget icon;
   final bool startSessionOnOpen;
   final ValueChanged<HermesLiveChatException>? onError;
@@ -43,7 +46,7 @@ class HermesLiveChatLauncher extends StatelessWidget {
           MaterialPageRoute<void>(
             builder: (_) => HermesLiveChatPage(
               identity: identity,
-              title: title,
+              title: _title,
               locale: locale,
               startSessionOnOpen: startSessionOnOpen,
               onError: onError,
@@ -59,16 +62,18 @@ class HermesLiveChatPage extends StatefulWidget {
   const HermesLiveChatPage({
     super.key,
     required this.identity,
-    this.title = '在线客服',
+    String? title,
     this.locale,
     this.welcome,
     this.startSessionOnOpen = false,
     this.client,
     this.onError,
-  });
+  }) : _title = title;
 
   final VisitorIdentity identity;
-  final String title;
+  final String? _title;
+  ChatStrings get _strings => ChatStrings.resolve(locale, identity.locale);
+  String get title => _title ?? _strings.title;
   final String? locale;
   final String? welcome;
   final bool startSessionOnOpen;
@@ -81,6 +86,7 @@ class HermesLiveChatPage extends StatefulWidget {
 
 class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   late final HermesLiveChat _client;
+  late final ChatStrings _strings;
   final _input = TextEditingController();
   final _scroll = ScrollController();
   final _imagePicker = ImagePicker();
@@ -115,11 +121,32 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   @override
   void initState() {
     super.initState();
+    _strings = widget._strings;
     _client = widget.client ?? HermesLiveChat.instance;
     _displayedConversationId = _client.currentConversationId;
     _events = _client.events.listen(_handleEvent);
     _scroll.addListener(_onScroll);
     _bootstrap();
+  }
+
+  // The host can refresh identity data before the first send. Only pin the
+  // UI language at open, not the credentials used when starting a session.
+  VisitorIdentity get _identity {
+    final visitor = widget.identity;
+    if (visitor.locale == _strings.locale) return visitor;
+    return VisitorIdentity(
+      customerId: visitor.customerId,
+      externalUserId: visitor.externalUserId,
+      businessId: visitor.businessId,
+      ticketId: visitor.ticketId,
+      number: visitor.number,
+      email: visitor.email,
+      name: visitor.name,
+      avatar: visitor.avatar,
+      locale: _strings.locale,
+      attrs: visitor.attrs,
+      identityToken: visitor.identityToken,
+    );
   }
 
   @override
@@ -143,10 +170,10 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   Future<void> _loadWelcome() async {
     try {
       final welcome = widget.welcome ??
-          await _client.prefetchWelcome(locale: widget.locale);
+          await _client.prefetchWelcome(locale: _strings.locale);
       if (!mounted) return;
       setState(() {
-        _welcome = welcome.trim().isEmpty ? null : welcome.trim();
+        _welcome = welcome.trim().isEmpty ? null : welcome;
         _errorText = null;
       });
     } on HermesLiveChatException catch (error) {
@@ -174,7 +201,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       _errorText = null;
     });
     try {
-      await _client.startSession(widget.identity);
+      await _client.startSession(_identity);
       if (!mounted) return;
       _hasSession = true;
       _sessionBlocked = false;
@@ -280,9 +307,9 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       final bytes = await image.readAsBytes();
       if (bytes.isEmpty || bytes.length > 10 * 1024 * 1024) {
         _handleError(
-          const HermesLiveChatException(
+          HermesLiveChatException(
             HermesLiveChatError.attachmentTooLarge,
-            message: '图片不能超过 10MB',
+            message: _strings.imageTooLarge,
           ),
         );
         return;
@@ -516,15 +543,16 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     }
   }
 
-  void _handleError(HermesLiveChatException error) {
+  void _handleError(HermesLiveChatException error, {String? fallback}) {
     if (!mounted) return;
     final blocking = _isBlockingIdentityError(error);
     if (blocking && _sessionBlocked) return;
     widget.onError?.call(error);
     setState(() {
-      _errorText = error.message ?? error.error.name;
+      _errorText = _strings.failure(error.error, fallback: fallback);
       if (blocking) {
         _sessionBlocked = true;
+        _loadingWelcome = false;
         _hasSession = false;
         _welcome = null;
       }
@@ -556,12 +584,21 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       child: Builder(
         builder: (context) {
           final colorScheme = Theme.of(context).colorScheme;
+          final route = ModalRoute.of(context);
+          final dialog = route is PageRoute && route.fullscreenDialog;
           return Scaffold(
             appBar: AppBar(
-              title: Text(widget.title),
+              leading: route?.impliesAppBarDismissal == true
+                  ? IconButton(
+                      tooltip: dialog ? _strings.close : _strings.back,
+                      icon: dialog ? const Icon(Icons.close) : const BackButtonIcon(),
+                      onPressed: () => Navigator.maybePop(context),
+                    )
+                  : null,
+              title: Text(widget._title ?? _strings.title, maxLines: 1, overflow: TextOverflow.ellipsis),
               bottom: PreferredSize(
                 preferredSize: const Size.fromHeight(28),
-                child: _ConnectionBar(state: _connectionState),
+                child: _ConnectionBar(state: _connectionState, strings: _strings),
               ),
             ),
             body: SafeArea(
@@ -569,6 +606,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
                 children: [
                   if (_errorText != null)
                     _ErrorBanner(
+                      strings: _strings,
                       message: _errorText!,
                       onClose: () {
                         if (_sessionBlocked) return;
@@ -581,6 +619,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
                     child: _buildMessageList(colorScheme),
                   ),
                   _Composer(
+                    strings: _strings,
                     controller: _input,
                     enabled: !_conversationClosed && !_sessionBlocked,
                     busy: _starting || _sending || _uploadingImage,
@@ -598,8 +637,9 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   }
 
   Widget _buildMessageList(ColorScheme colorScheme) {
+    if (_sessionBlocked && _messages.isEmpty) return const SizedBox.shrink();
     if (_loadingWelcome && _messages.isEmpty) {
-      return const Center(child: _TypingLoader(label: '正在加载会话'));
+      return Center(child: _TypingLoader(label: _strings.loading));
     }
 
     // Show the prefetched welcome whenever there is no active conversation —
@@ -633,7 +673,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     if (visible.isEmpty && !showHistoryToggle && trailingCard == null) {
       return Center(
         child: Text(
-          '开始输入消息',
+          _strings.startTyping,
           style: TextStyle(color: colorScheme.onSurfaceVariant),
         ),
       );
@@ -641,6 +681,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
 
     final headerCount = showHistoryToggle ? 1 : 0;
     return RefreshIndicator(
+      semanticsLabel: _strings.loadingHistory,
       onRefresh: _loadHistory,
       notificationPredicate: (_) => showHistoryToggle && !_historyLoading,
       child: ListView.builder(
@@ -651,6 +692,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
         itemBuilder: (context, index) {
           if (showHistoryToggle && index == 0) {
             return _HistoryToggle(
+              strings: _strings,
               loading: _historyLoading,
               onTap: _historyLoading ? null : () => unawaited(_loadHistory()),
             );
@@ -658,7 +700,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
           final messageIndex = index - headerCount;
           if (messageIndex == visible.length) return trailingCard!;
           final message = visible[messageIndex];
-          final bubble = _MessageBubble.fromMessage(message);
+          final bubble = _MessageBubble.fromMessage(message, _strings);
           if (anchors[message.conversationId] != messageIndex) return bubble;
           final card = _satisfactionCard(message.conversationId);
           return card == null ? bubble : Column(children: [bubble, card]);
@@ -697,6 +739,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   Widget? _satisfactionCard(String id) {
     final sat = _visibleSatisfaction(id);
     return sat == null ? null : _SatisfactionCard(
+      strings: _strings,
       satisfaction: sat,
       onTap: () => _openSatisfaction(id),
     );
@@ -722,7 +765,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
     final route = ModalBottomSheetRoute<ConversationSatisfaction>(
       settings: RouteSettings(name: id),
       capturedThemes: InheritedTheme.capture(from: context, to: navigator.context),
-      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      barrierLabel: _strings.notNow,
       modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor ?? Colors.black54,
       isScrollControlled: true,
       useSafeArea: true,
@@ -733,6 +776,7 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       builder: (_) => Theme(
         data: hermesChatTheme(),
         child: _SatisfactionSheet(
+          strings: _strings,
           client: _client,
           conversationId: id,
           satisfaction: sat,
@@ -749,8 +793,10 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       // User dismissed via the scrim, back or a drag (not a thread switch).
       try {
         await _client.skipSatisfaction(conversationId: id);
-      } on HermesLiveChatException catch (error) {
-        if (mounted && id == _inviteThreadId) _handleError(error);
+      } on Exception catch (error) {
+        if (mounted && id == _inviteThreadId) {
+          _handleError(_satisfactionError(error), fallback: _strings.skipFailed);
+        }
       }
     }
     if (mounted) _maybeAutoOpenSatisfaction();
@@ -809,8 +855,30 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
   }
 }
 
+// Request timeouts and transport exceptions can arrive without an SDK code.
+HermesLiveChatException _satisfactionError(Exception error) =>
+    error is HermesLiveChatException
+        ? error
+        : HermesLiveChatException(HermesLiveChatError.unknown, message: error.toString());
+
+// Treat blank wire fields as absent without trimming configured content.
+String _configured(Object? value, String fallback) =>
+    value is String && value.trim().isNotEmpty ? value : fallback;
+
+String _solvedLabel(Map<String, Object?>? item, bool solved, ChatStrings strings) =>
+    solved
+        ? _configured(item?['solved_label'], strings.solved)
+        : _configured(item?['unsolved_label'], strings.unsolved);
+
+String _ratingLabel(Map<String, Object?>? item, int rating, String fallback) {
+  final labels = item?['labels'];
+  if (labels is! Map) return fallback;
+  return _configured(labels['$rating'] ?? labels[rating], fallback);
+}
+
 class _SatisfactionCard extends StatelessWidget {
-  const _SatisfactionCard({required this.satisfaction, required this.onTap});
+  const _SatisfactionCard({required this.strings, required this.satisfaction, required this.onTap});
+  final ChatStrings strings;
   final ConversationSatisfaction satisfaction;
   final VoidCallback onTap;
 
@@ -819,14 +887,21 @@ class _SatisfactionCard extends StatelessWidget {
     final active = satisfaction.status == 'pending' || satisfaction.status == 'skipped';
     final config = satisfaction.formConfig;
     final title = switch (satisfaction.status) {
-      'evaluated' => (config?.thankYouText?.trim().isNotEmpty ?? false) ? config!.thankYouText! : 'Thank you for your feedback!',
-      'expired' => 'Rating expired',
+      'evaluated' => _configured(config?.thankYouText, strings.thanks),
+      'expired' => strings.expired,
       // 流内卡片标题固定为“评价本次服务”，不复用弹窗标题。
-      _ => 'Rate this service',
+      _ => strings.rate,
     };
     final details = <String>[];
-    if (satisfaction.solved != null) details.add(satisfaction.solved! ? 'Solved' : 'Not solved');
-    if (satisfaction.rating != null) details.add('★' * satisfaction.rating!.clamp(0, 5));
+    if (satisfaction.solved != null) {
+      details.add(_solvedLabel(config?.solvedItem, satisfaction.solved!, strings));
+    }
+    final rating = satisfaction.rating;
+    if (rating != null) {
+      details.add('★' * rating.clamp(0, 5));
+      final label = _configured(satisfaction.ratingLabel, _ratingLabel(config?.ratingItem, rating, ''));
+      if (label.isNotEmpty) details.add(label);
+    }
     final remark = satisfaction.remark;
     if (remark != null && remark.trim().isNotEmpty) details.add('“$remark”');
     return Card(
@@ -839,8 +914,26 @@ class _SatisfactionCard extends StatelessWidget {
     );
   }
 }
-class _SatisfactionSheet extends StatefulWidget { const _SatisfactionSheet({required this.client, required this.conversationId, required this.satisfaction}); final HermesLiveChat client; final String conversationId; final ConversationSatisfaction satisfaction; @override State<_SatisfactionSheet> createState() => _SatisfactionSheetState(); }
+
+class _SatisfactionSheet extends StatefulWidget {
+  const _SatisfactionSheet({
+    required this.strings,
+    required this.client,
+    required this.conversationId,
+    required this.satisfaction,
+  });
+
+  final ChatStrings strings;
+  final HermesLiveChat client;
+  final String conversationId;
+  final ConversationSatisfaction satisfaction;
+
+  @override
+  State<_SatisfactionSheet> createState() => _SatisfactionSheetState();
+}
+
 class _SatisfactionSheetState extends State<_SatisfactionSheet> {
+  ChatStrings get strings => widget.strings;
   bool? solved;
   int? rating;
   final remark = TextEditingController();
@@ -882,20 +975,20 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     final ratingItem = config?.ratingItem;
     final remarkItem = config?.remarkItem;
     if (solvedItem?['enabled'] == true && solvedItem?['required'] == true && solved == null) {
-      setState(() => error = 'Please select whether your issue was solved');
+      setState(() => error = strings.solvedRequired);
       return;
     }
     if (ratingItem?['enabled'] == true && ratingItem?['required'] == true && rating == null) {
-      setState(() => error = 'Please select a rating');
+      setState(() => error = strings.ratingRequired);
       return;
     }
     final text = remark.text.trim();
     if (remarkItem?['enabled'] == true && remarkItem?['required'] == true && text.isEmpty) {
-      setState(() => error = 'Please enter your feedback');
+      setState(() => error = strings.remarkRequired);
       return;
     }
     if (text.isEmpty && _ratingRequiresRemark) {
-      setState(() => error = 'Please tell us why you chose this rating');
+      setState(() => error = strings.ratingRemarkRequired);
       return;
     }
     setState(() {
@@ -911,11 +1004,11 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
       );
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       Navigator.pop(context, result);
-    } on HermesLiveChatException catch (exception) {
+    } on Exception catch (exception) {
       if (!mounted) return;
       setState(() {
         submitting = false;
-        error = exception.message ?? 'Submission failed';
+        error = strings.failure(_satisfactionError(exception).error, fallback: strings.submitFailed);
       });
     }
   }
@@ -933,11 +1026,11 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
       final result = await widget.client.skipSatisfaction(conversationId: widget.conversationId);
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       Navigator.pop(context, result);
-    } on HermesLiveChatException catch (exception) {
+    } on Exception catch (exception) {
       if (!mounted) return;
       setState(() {
         submitting = false;
-        error = exception.message ?? 'Could not skip evaluation';
+        error = strings.failure(_satisfactionError(exception).error, fallback: strings.skipFailed);
       });
     }
   }
@@ -947,7 +1040,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     final selected = solved == value;
     return Semantics(
       selected: selected,
-      child: OutlinedButton.icon(
+      child: OutlinedButton(
         onPressed: submitting ? null : () => setState(() => solved = selected ? null : value),
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(92, 34),
@@ -958,16 +1051,21 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
           backgroundColor: selected ? colors.primary.withValues(alpha: 0.08) : colors.surface,
           textStyle: Theme.of(context).textTheme.labelLarge,
         ),
-        icon: Icon(value ? Icons.thumb_up_outlined : Icons.thumb_down_outlined, size: 16),
-        label: Text(label, textAlign: TextAlign.center),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(value ? Icons.thumb_up_outlined : Icons.thumb_down_outlined, size: 16),
+            const SizedBox(width: 8),
+            Flexible(child: Text(label, textAlign: TextAlign.center)),
+          ],
+        ),
       ),
     );
   }
 
   Widget _stars(Map<String, Object?> item) {
     final colors = Theme.of(context).colorScheme;
-    final labels = item['labels'] as Map?;
-    final label = labels?['$rating'] ?? labels?[rating] ?? '$rating stars';
+    final selected = rating;
     return Column(
       children: [
         ConstrainedBox(
@@ -977,7 +1075,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
               for (var star = 1; star <= 5; star++)
                 Expanded(
                   child: IconButton(
-                    tooltip: '$star / 5',
+                    tooltip: strings.stars(star),
                     isSelected: rating == star,
                     padding: EdgeInsets.zero,
                     icon: const Icon(Icons.star_rounded),
@@ -992,7 +1090,9 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
           ),
         ),
         Text(
-          rating == null ? 'Tap a star to rate' : '$label',
+          selected == null
+              ? strings.tapToRate
+              : _ratingLabel(item, selected, strings.stars(selected)),
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
         ),
@@ -1002,7 +1102,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
 
   Widget _remarkField(Map<String, Object?> item) {
     final theme = Theme.of(context);
-    final placeholder = item['placeholder'] ?? 'Share your feedback';
+    final placeholder = _configured(item['placeholder'], strings.remark);
     final required = item['required'] == true || _ratingRequiresRemark;
     final border = OutlineInputBorder(
       borderRadius: BorderRadius.circular(10),
@@ -1017,7 +1117,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
       decoration: InputDecoration(
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        hintText: required ? '$placeholder (required)' : '$placeholder',
+        hintText: required ? '$placeholder${strings.requiredSuffix}' : placeholder,
         hintMaxLines: 8,
         hintStyle: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         border: border,
@@ -1048,7 +1148,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
               children: [
                 if (solvedItem?['required'] == true)
                   TextSpan(text: '* ', style: TextStyle(color: colors.error)),
-                TextSpan(text: '${solvedItem?['prompt'] ?? ''}'),
+                TextSpan(text: _configured(solvedItem?['prompt'], strings.solvedPrompt)),
               ],
             ),
             style: theme.textTheme.titleSmall,
@@ -1059,8 +1159,8 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
             alignment: WrapAlignment.center,
             spacing: 12,
             children: [
-              _solvedOption(true, '${solvedItem?['solved_label'] ?? 'Solved'}'),
-              _solvedOption(false, '${solvedItem?['unsolved_label'] ?? 'Not solved'}'),
+              _solvedOption(true, _solvedLabel(solvedItem, true, strings)),
+              _solvedOption(false, _solvedLabel(solvedItem, false, strings)),
             ],
           ),
         ],
@@ -1083,7 +1183,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
             shape: const StadiumBorder(),
           ),
           child: Text(
-            submitting ? 'Submitting…' : (config?.submitButtonText ?? 'Submit'),
+            submitting ? strings.submitting : _configured(config?.submitButtonText, strings.submit),
             textAlign: TextAlign.center,
           ),
         ),
@@ -1110,12 +1210,12 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
                       children: [
                         Expanded(
                           child: Text(
-                            config?.modalTitle ?? 'Rate this service',
+                            _configured(config?.modalTitle, strings.rate),
                             style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                           ),
                         ),
                         IconButton(
-                          tooltip: 'Not now',
+                          tooltip: strings.notNow,
                           icon: const Icon(Icons.close, size: 20),
                           color: colors.onSurfaceVariant,
                           onPressed: submitting ? null : _skip,
@@ -1139,15 +1239,16 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
 }
 
 class _HistoryToggle extends StatelessWidget {
-  const _HistoryToggle({required this.loading, this.onTap});
+  const _HistoryToggle({required this.strings, required this.loading, this.onTap});
 
+  final ChatStrings strings;
   final bool loading;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final label = loading ? '正在加载更早消息...' : '查看更早消息';
+    final label = loading ? strings.loadingHistory : strings.history;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Center(
@@ -1167,9 +1268,8 @@ class _HistoryToggle extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
               ],
-              Text(
-                label,
-                style: TextStyle(color: colorScheme.onSurfaceVariant),
+              Flexible(
+                child: Text(label, style: TextStyle(color: colorScheme.onSurfaceVariant)),
               ),
             ],
           ),
@@ -1180,18 +1280,14 @@ class _HistoryToggle extends StatelessWidget {
 }
 
 class _ConnectionBar extends StatelessWidget {
-  const _ConnectionBar({required this.state});
+  const _ConnectionBar({required this.strings, required this.state});
+  final ChatStrings strings;
   final ConnectionState state;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final text = switch (state) {
-      ConnectionState.connecting => '连接中',
-      ConnectionState.connected => '已连接',
-      ConnectionState.disconnected => '已断开',
-      ConnectionState.idle => '未连接',
-    };
+    final text = strings.connection(state);
     final color = switch (state) {
       ConnectionState.connected => colorScheme.primary,
       ConnectionState.connecting => colorScheme.tertiary,
@@ -1212,8 +1308,9 @@ class _ConnectionBar extends StatelessWidget {
 }
 
 class _ErrorBanner extends StatelessWidget {
-  const _ErrorBanner({required this.message, required this.onClose});
+  const _ErrorBanner({required this.strings, required this.message, required this.onClose});
 
+  final ChatStrings strings;
   final String message;
   final VoidCallback onClose;
 
@@ -1237,7 +1334,7 @@ class _ErrorBanner extends StatelessWidget {
               ),
             ),
             IconButton(
-              tooltip: '关闭',
+              tooltip: strings.close,
               icon: Icon(Icons.close, color: colorScheme.onErrorContainer),
               onPressed: onClose,
             ),
@@ -1250,6 +1347,7 @@ class _ErrorBanner extends StatelessWidget {
 
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
+    required this.strings,
     required this.text,
     required this.mine,
     required this.senderType,
@@ -1257,14 +1355,15 @@ class _MessageBubble extends StatelessWidget {
     this.imageUrl,
   });
 
-  factory _MessageBubble.fromMessage(Message message) {
+  factory _MessageBubble.fromMessage(Message message, ChatStrings strings) {
     final content = message.content;
     final imageUrl =
         MessageContentType.fromRaw(message.contentType) == MessageContentType.image
             ? content['url']?.toString()
             : null;
     return _MessageBubble(
-      text: _textForMessage(message),
+      strings: strings,
+      text: _textForMessage(message, strings),
       imageUrl: imageUrl,
       mine: MessageSenderType.fromRaw(message.senderType).isMine,
       senderType: message.senderType,
@@ -1272,6 +1371,7 @@ class _MessageBubble extends StatelessWidget {
     );
   }
 
+  final ChatStrings strings;
   final String text;
   final bool mine;
   final String senderType;
@@ -1340,12 +1440,13 @@ class _MessageBubble extends StatelessWidget {
                               color: colorScheme.surfaceContainerHighest,
                               child: Image.network(
                                 imageUrl!,
+                                semanticLabel: strings.image,
                                 width: _imageMaxWidth,
                                 fit: BoxFit.contain,
                                 errorBuilder: (_, __, ___) => Padding(
                                   padding: const EdgeInsets.all(8),
                                   child: Text(
-                                    '图片加载失败',
+                                    strings.imageFailed,
                                     style: TextStyle(color: foreground),
                                   ),
                                 ),
@@ -1370,8 +1471,8 @@ class _MessageBubble extends StatelessWidget {
                                     _markdownStyleSheet(context, foreground),
                                 onTapLink: (_, href, __) =>
                                     unawaited(_openMarkdownLink(href)),
-                                imageBuilder: (uri, _, __) =>
-                                    _buildMarkdownImage(uri),
+                                imageBuilder: (uri, _, alt) =>
+                                    _buildMarkdownImage(uri, alt, strings),
                               ),
                     ],
                   ),
@@ -1429,7 +1530,7 @@ Future<void> _openMarkdownLink(String? href) async {
 }
 
 /// 渲染 markdown 正文里的内联图片 `![](url)`：限制最大尺寸、弱面色占位、失败兜底文案。
-Widget _buildMarkdownImage(Uri uri) {
+Widget _buildMarkdownImage(Uri uri, String? alt, ChatStrings strings) {
   return ConstrainedBox(
     constraints: const BoxConstraints(maxWidth: 240, maxHeight: 320),
     child: ClipRRect(
@@ -1438,12 +1539,13 @@ Widget _buildMarkdownImage(Uri uri) {
         color: HermesChatPalette.surfaceMuted,
         child: Image.network(
           uri.toString(),
+          semanticLabel: _configured(alt, strings.image),
           fit: BoxFit.contain,
-          errorBuilder: (_, __, ___) => const Padding(
-            padding: EdgeInsets.all(8),
+          errorBuilder: (_, __, ___) => Padding(
+            padding: const EdgeInsets.all(8),
             child: Text(
-              '图片加载失败',
-              style: TextStyle(color: HermesChatPalette.textMuted),
+              strings.imageFailed,
+              style: const TextStyle(color: HermesChatPalette.textMuted),
             ),
           ),
         ),
@@ -1464,6 +1566,7 @@ String _twoDigits(int value) {
 
 class _Composer extends StatelessWidget {
   const _Composer({
+    required this.strings,
     required this.controller,
     required this.enabled,
     required this.busy,
@@ -1472,6 +1575,7 @@ class _Composer extends StatelessWidget {
     required this.onAttachImage,
   });
 
+  final ChatStrings strings;
   final TextEditingController controller;
   final bool enabled;
   final bool busy;
@@ -1490,7 +1594,7 @@ class _Composer extends StatelessWidget {
         child: Row(
           children: [
             IconButton(
-              tooltip: '发送图片',
+              tooltip: strings.sendImage,
               icon: const Icon(Icons.image_outlined),
               onPressed: enabled && !busy ? onAttachImage : null,
             ),
@@ -1504,7 +1608,8 @@ class _Composer extends StatelessWidget {
                 textInputAction: TextInputAction.send,
                 onSubmitted: (_) => onSend(),
                 decoration: InputDecoration(
-                  hintText: enabled ? '输入消息' : '会话已结束',
+                  hintText: enabled ? strings.typeMessage : strings.closed,
+                  hintMaxLines: 2,
                   filled: true,
                   fillColor: colorScheme.surfaceContainerHighest
                       .withValues(alpha: 0.45),
@@ -1521,7 +1626,7 @@ class _Composer extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             IconButton.filled(
-              tooltip: '发送',
+              tooltip: busy ? (uploadingImage ? strings.uploading : strings.sending) : strings.send,
               icon: busy
                   ? _ButtonTypingDots(
                       color: colorScheme.onPrimary,
@@ -1708,10 +1813,11 @@ class _TypingDotsState extends State<_TypingDots>
 }
 
 /// 取消息要展示的文案。IO 薄层：从 content 取出原始字段，规则委托给纯函数 [MessageDisplayRules.displayText]。
-String _textForMessage(Message message) {
+String _textForMessage(Message message, ChatStrings strings) {
   return MessageDisplayRules.displayText(
     rawContentType: message.contentType,
-    text: message.content['text']?.toString(),
+    text: message.content['text']?.toString() ??
+        (message.contentType == MessageContentType.file.raw ? strings.file : null),
     caption: message.content['caption']?.toString(),
   );
 }

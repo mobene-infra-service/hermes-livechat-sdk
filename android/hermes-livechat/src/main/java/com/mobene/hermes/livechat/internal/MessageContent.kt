@@ -105,11 +105,21 @@ object MessageDisplayRules {
      * @param rawContentType 后端原始 `content_type`。
      * @param rawText 后端 `content.text` 原始值（未 trim）。
      */
-    fun displayText(rawContentType: String, rawText: String): String {
+    fun displayText(rawContentType: String, rawText: String): String =
+        displayText(rawContentType, rawText, null)
+
+    // Only the built-in page localizes known placeholders; never translate message text.
+    internal fun displayText(rawContentType: String, rawText: String, language: ChatLanguage?): String {
         val trimmed = rawText.trim()
         if (trimmed.isNotEmpty()) return trimmed
-        return when (MessageContentType.fromRaw(rawContentType)) {
-            MessageContentType.IMAGE -> ""
+        val type = MessageContentType.fromRaw(rawContentType)
+        if (type == MessageContentType.IMAGE) return ""
+        if (language == null) return "[$rawContentType]"
+        return when (type) {
+            MessageContentType.TEXT -> language.message
+            MessageContentType.FILE -> language.file
+            MessageContentType.WELCOME -> language.welcome
+            MessageContentType.CLOSE -> language.closed
             else -> "[$rawContentType]"
         }
     }
