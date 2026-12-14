@@ -111,10 +111,8 @@ class HermesLiveChatActivity : Activity() {
     private var pendingText: String? = null
     private var suppressMessageScroll = false
     private var needsScrollAfterSuppressedUpdate = false
-    // Closed-conversation ids whose messages can be pulled in as history on
-    // demand. Populated when a session opens; the messages themselves are not
-    // loaded until the visitor taps the toggle bar or scrolls to the top.
-    private var historyConversationIds: List<String> = emptyList()
+    // Keep the rating snapshots with collapsed history. Messages are fetched on demand.
+    private var historyConversations: List<Conversation> = emptyList()
     private var historyLoading = false
     private var historyToggle: TextView? = null
     private var historyPullStartY: Float? = null
@@ -460,42 +458,95 @@ class HermesLiveChatActivity : Activity() {
         return strings.solvedLabel(solved, this?.solvedItem?.optStringOrNull(key))
     }
 
-    private fun renderSatisfaction(conversation: Conversation, sat: ConversationSatisfaction, auto: Boolean) {
-        satisfactionCards[conversation.uuid]?.let(messages::removeView)
-        satisfactionCards.remove(conversation.uuid)
-        if (sat.status == "not_invited") return
-        val expired = satisfactionExpired(sat)
+    private fun satisfactionResultCard(sat: ConversationSatisfaction): LinearLayout {
         val config = sat.formConfig
-        val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xfff1f5f9.toInt()) }
-        val title = TextView(this).apply { textSize = 15f }
-        val action = Button(this).apply { setAllCaps(false) }
-        when {
-            expired -> { title.text = strings.ratingExpired; action.visibility = View.GONE }
-            sat.status == "evaluated" -> {
-                title.text = config?.thankYouText?.takeIf { it.isNotBlank() } ?: strings.thanks
-                action.visibility = View.GONE
-                val parts = mutableListOf<String>()
-                sat.solved?.let { parts.add(config.solvedLabel(it)) }
-                sat.rating?.let { rating ->
-                    val label = config?.ratingItem?.optJSONObject("labels")?.optStringOrNull(rating.toString())
-                    val caption = strings.ratingCaption(rating, label, sat.ratingLabel)
-                    parts.add("★".repeat(rating.coerceIn(0, 5)) + " " + caption)
-                }
-                sat.remark?.takeIf { it.isNotBlank() }?.let { parts.add("“$it”") }
-                if (parts.isNotEmpty()) card.addView(TextView(this).apply { text = parts.joinToString(" · "); textSize = 13f })
-            }
-            else -> {
-                // 流内卡片标题固定为“评价本次服务”，不复用弹窗标题。
-                title.text = strings.ratingTitle
-                action.text = strings.rateNow
-                action.setOnClickListener { showSatisfactionDialog(conversation, sat) }
-                if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) {
-                    card.post { showSatisfactionDialog(conversation, sat) }
-                }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.WHITE, BORDER, dp(1), dp(12).toFloat())
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            val width = minOf(dp(224), resources.displayMetrics.widthPixels - dp(28))
+            layoutParams = LinearLayout.LayoutParams(width, WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(8)
+                bottomMargin = dp(8)
             }
         }
-        card.addView(title); card.addView(action); messages.addView(card); satisfactionCards[conversation.uuid] = card
-        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        fun label(value: String, color: Int) = TextView(this).apply {
+            text = value
+            textSize = 12f
+            includeFontPadding = false
+            minHeight = dp(17)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(color)
+        }
+        fun addRow(view: View) {
+            card.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                if (card.childCount > 0) topMargin = dp(6)
+            })
+        }
+
+        val thanks = config?.thankYouText?.takeIf { it.isNotBlank() } ?: strings.thanks
+        addRow(label(thanks, TEXT_PRIMARY).apply { setTypeface(typeface, Typeface.BOLD) })
+        // Old snapshots may lack form_config. Only an explicit disable hides a saved answer.
+        val rating = sat.rating
+        if (rating != null && config?.ratingItem?.optBoolean("enabled", true) != false) {
+            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            for (star in 1..5) {
+                row.addView(ImageView(this).apply {
+                    setImageResource(android.R.drawable.btn_star_big_on)
+                    setColorFilter(if (star <= rating) 0xfff59e0b.toInt() else BORDER)
+                    if (star == 1) contentDescription = strings.starDescription(rating)
+                }, dp(16), dp(16))
+            }
+            val configured = config?.ratingItem?.optJSONObject("labels")?.optStringOrNull(rating.toString())
+            val caption = strings.ratingCaption(rating, configured, sat.ratingLabel)
+            row.addView(label(caption, 0xffd97706.toInt()).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(4), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addRow(row)
+        }
+        if (sat.solved != null && config?.solvedItem?.optBoolean("enabled", true) != false) {
+            addRow(label(config.solvedLabel(sat.solved), TEXT_SECONDARY))
+        }
+        if (!sat.remark.isNullOrBlank() && config?.remarkItem?.optBoolean("enabled", true) != false) {
+            addRow(label("“${sat.remark}”", 0xff64748b.toInt()))
+        }
+        return card
+    }
+
+    private fun renderSatisfaction(conversation: Conversation, sat: ConversationSatisfaction, auto: Boolean) {
+        if (sat.status == "not_invited") {
+            satisfactionCards.remove(conversation.uuid)?.let(messages::removeView)
+            return
+        }
+        val card = if (sat.status == "evaluated") satisfactionResultCard(sat) else {
+            val expired = satisfactionExpired(sat)
+            val invitation = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                setBackgroundColor(SURFACE_MUTED)
+            }
+            invitation.addView(TextView(this).apply {
+                text = if (expired) strings.ratingExpired else strings.ratingTitle
+                textSize = 15f
+            })
+            if (!expired) {
+                invitation.addView(Button(this).apply {
+                    setAllCaps(false)
+                    text = strings.rateNow
+                    setOnClickListener { showSatisfactionDialog(conversation, sat) }
+                })
+                if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) {
+                    invitation.post { showSatisfactionDialog(conversation, sat) }
+                }
+            }
+            invitation
+        }
+        // Submission and the event echo must update the same conversation in place.
+        val previous = satisfactionCards.put(conversation.uuid, card)
+        if (previous != null) replaceMessageRow(previous, card) else messages.addView(card)
+        if (messages.getChildAt(messages.childCount - 1) === card) requestScrollToBottom()
     }
 
     // Keep the touch target taller than the visible pill, without host button insets.
@@ -991,10 +1042,12 @@ class HermesLiveChatActivity : Activity() {
         started = true
         clearErrorBanner()
         val activeId = HermesLiveChat.currentConversationId
-        // Closed conversations are not loaded eagerly: record their ids so the
-        // toggle bar knows there is earlier history to pull in on demand.
         val listedConversations = runCatching { HermesLiveChat.conversations() }.getOrDefault(emptyList())
-        historyConversationIds = closedConversationIds(listedConversations, activeId)
+        historyConversations = listedConversations.asSequence()
+            .filter { it.status == "closed" && it.uuid.isNotEmpty() && it.uuid != activeId }
+            .distinctBy { it.uuid }
+            .take(3)
+            .toList()
         // 重开页面时按服务端持久化的 pending 状态补弹；skipped/evaluated/expired 绝不打扰。
         listedConversations
             .filter { it.status == "closed" && it.satisfaction?.status == "pending" }
@@ -1012,25 +1065,10 @@ class HermesLiveChatActivity : Activity() {
         refreshHistoryToggle()
     }
 
-    // closedConversationIds lists the most recent closed conversations whose
-    // messages can be pulled in as history, newest first and capped to keep the
-    // on-demand fetch bounded. The active conversation (if any) is excluded — it
-    // is the live thread, not history.
-    private fun closedConversationIds(conversations: List<Conversation>, activeId: String?): List<String> {
-        val ids = mutableListOf<String>()
-        for (item in conversations) {
-            if (ids.size >= 3) break
-            if (item.uuid.isEmpty() || item.uuid == activeId) continue
-            if (item.status != "closed") continue
-            if (item.uuid !in ids) ids.add(item.uuid)
-        }
-        return ids
-    }
-
     // refreshHistoryToggle shows or hides the "view earlier messages" bar at the
     // top of the list. It appears only while there is unloaded closed history.
     private fun refreshHistoryToggle() {
-        val shouldShow = historyConversationIds.isNotEmpty()
+        val shouldShow = historyConversations.isNotEmpty()
         if (!shouldShow) {
             historyToggle?.let(messages::removeView)
             historyToggle = null
@@ -1060,17 +1098,17 @@ class HermesLiveChatActivity : Activity() {
     // reveals it while keeping the visitor's view anchored. If more history is
     // available the toggle remains so the visitor can keep paging upward.
     private fun loadHistory() {
-        if (historyLoading || historyConversationIds.isEmpty()) return
+        if (historyLoading) return
+        val conversation = historyConversations.firstOrNull() ?: return
         historyLoading = true
         refreshHistoryToggle()
         scope.launch {
             runCatching {
-                val conversationId = historyConversationIds.first()
-                HermesLiveChat.conversationMessages(conversationId)
+                HermesLiveChat.conversationMessages(conversation.uuid)
             }.onSuccess { loaded ->
                 clearErrorBanner()
-                historyConversationIds = historyConversationIds.drop(1)
-                prependHistory(loaded)
+                historyConversations = historyConversations.filterNot { it.uuid == conversation.uuid }
+                prependHistory(conversation, loaded)
             }.onFailure {
                 handleSessionError(it, fallback = strings.historyFailed)
             }.also {
@@ -1081,7 +1119,7 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun handleHistoryPull(event: MotionEvent) {
-        if (historyLoading || historyConversationIds.isEmpty()) {
+        if (historyLoading || historyConversations.isEmpty()) {
             resetHistoryPull()
             return
         }
@@ -1117,10 +1155,11 @@ class HermesLiveChatActivity : Activity() {
     // prependHistory inserts older messages above the current chat, below the
     // toggle bar, and keeps the visitor anchored on what they were reading by
     // offsetting the scroll by the height the inserted rows added.
-    private fun prependHistory(history: List<Message>) {
+    private fun prependHistory(conversation: Conversation, history: List<Message>) {
         val previousHeight = messages.height
         val previousScroll = scroll.scrollY
-        var insertAt = if (historyToggle != null) 1 else 0
+        val firstRow = if (historyToggle != null) 1 else 0
+        var insertAt = firstRow
         for (message in history) {
             if (hasMessageIdentity(message)) continue
             rememberMessageKeys(message)
@@ -1128,6 +1167,19 @@ class HermesLiveChatActivity : Activity() {
             messages.addView(row, insertAt)
             insertAt += 1
             markMessageReadIfNeeded(message)
+        }
+        // A result submitted on this page is newer than the collapsed history snapshot.
+        if (insertAt > firstRow) {
+            val existing = satisfactionCards[conversation.uuid]
+            val snapshot = conversation.satisfaction
+            if (existing != null) {
+                messages.removeView(existing)
+                messages.addView(existing, insertAt)
+            } else if (snapshot?.status == "evaluated") {
+                val card = satisfactionResultCard(snapshot)
+                satisfactionCards[conversation.uuid] = card
+                messages.addView(card, insertAt)
+            }
         }
         // Hide the toggle now that history is loaded, then restore the reading
         // position once layout settles with the new rows measured.
