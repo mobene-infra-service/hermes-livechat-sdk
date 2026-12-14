@@ -4,23 +4,36 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.RotateDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -38,6 +51,7 @@ import com.mobene.hermes.livechat.HermesLiveChatException
 import com.mobene.hermes.livechat.HermesLiveChatEvent
 import com.mobene.hermes.livechat.LiveChatConnectionState
 import com.mobene.hermes.livechat.Message
+import com.mobene.hermes.livechat.R
 import com.mobene.hermes.livechat.SatisfactionSubmission
 import com.mobene.hermes.livechat.VisitorIdentity
 import com.mobene.hermes.livechat.internal.MessageContentType
@@ -465,10 +479,49 @@ class HermesLiveChatActivity : Activity() {
         scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
+    // Keep the touch target taller than the visible pill, without host button insets.
+    private fun satisfactionButton(label: String, surface: Drawable, inset: Int) = Button(this, null, 0).apply {
+        val ripple = RippleDrawable(ColorStateList.valueOf(0x20000000), surface, null)
+        background = InsetDrawable(ripple, 0, dp(inset), 0, dp(inset))
+        text = label
+        textSize = 14f
+        setAllCaps(false)
+        isFocusable = true
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = 0
+        minHeight = dp(48)
+        stateListAnimator = null
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+    }
+
+    private fun satisfactionChoice(label: String, solved: Boolean): Button {
+        val selected = intArrayOf(android.R.attr.state_selected)
+        val normal = intArrayOf()
+        val tint = ColorStateList(arrayOf(selected, normal), intArrayOf(PRIMARY, TEXT_SECONDARY))
+        val thumb = requireNotNull(getDrawable(R.drawable.hermes_livechat_ic_thumb_up)).mutate()
+        thumb.setTintList(tint)
+        val icon = if (solved) thumb else RotateDrawable().apply {
+            drawable = thumb
+            toDegrees = 180f
+            setLevel(10000)
+        }
+        val pill = StateListDrawable().apply {
+            addState(selected, rounded(0xffeff6ff.toInt(), PRIMARY, dp(1), dp(32).toFloat()))
+            addState(normal, rounded(Color.WHITE, BORDER, dp(1), dp(32).toFloat()))
+        }
+        return satisfactionButton(label, pill, inset = 6).apply {
+            setTextColor(tint)
+            compoundDrawablePadding = dp(6)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null)
+        }
+    }
+
     private fun showSatisfactionDialog(conversation: Conversation, sat: ConversationSatisfaction) {
         if (satisfactionExpired(sat)) { renderSatisfaction(conversation, sat, false); return }
         satisfactionDialog?.dismiss()
-        val dialog = Dialog(this); satisfactionDialog = dialog
+        val dialog = Dialog(this, android.R.style.Theme_Material_Light_Dialog_NoActionBar)
+        satisfactionDialog = dialog
         val config = sat.formConfig
         // JSONObject? 在 lambda / && 链中不会被智能转换为非空，这里一次性取出开关与文案。
         val solvedItem = config?.solvedItem
@@ -482,35 +535,90 @@ class HermesLiveChatActivity : Activity() {
         val remarkRequired = remarkItem?.optBoolean("required") == true
         val requireOnLowRating = remarkItem?.optBoolean("require_on_low_rating") == true
         val remarkPlaceholder = remarkItem?.optString("placeholder")?.takeIf { it.isNotBlank() } ?: "Share your feedback"
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(18)) }
-        box.addView(TextView(this).apply { text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "Rate this service"; textSize = 18f })
+        fun row(top: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(top)
+        }
+        fun divider() = View(this).apply { setBackgroundColor(BORDER) }
+        val iconRipple = ColorStateList.valueOf(0x20000000)
+        val skip = Button(this, null, 0).apply {
+            text = "×"
+            isFocusable = true
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            contentDescription = "Not now"
+            textSize = 24f
+            setTextColor(TEXT_SECONDARY)
+            setPadding(0, 0, 0, 0)
+            background = RippleDrawable(iconRipple, null, rounded(Color.WHITE, radius = dp(24).toFloat()))
+        }
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(4), 0)
+            addView(TextView(context).apply {
+                text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "Rate this service"
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(TEXT_PRIMARY)
+                setPadding(0, dp(10), 0, dp(10))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(skip, dp(48), dp(48))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(14), dp(16), dp(12))
+        }
+        val error = TextView(this).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+            gravity = Gravity.CENTER
+            textSize = 13f
+            setTextColor(ERROR_TEXT)
+        }
 
         var solvedValue: Boolean? = null
         if (solvedEnabled) {
             val prompt = solvedItem?.optString("prompt")?.takeIf { it.isNotBlank() } ?: "Was your issue resolved?"
-            box.addView(TextView(this).apply { text = (if (solvedRequired) "* " else "") + prompt })
-            val yes = Button(this).apply { text = solvedItem?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved" }
-            val no = Button(this).apply { text = solvedItem?.optString("unsolved_label")?.takeIf { it.isNotBlank() } ?: "Not solved" }
-            val refresh = {
-                yes.alpha = if (solvedValue == true) 1f else 0.6f
-                no.alpha = if (solvedValue == false) 1f else 0.6f
+            box.addView(TextView(this).apply {
+                text = if (solvedRequired) SpannableString("* $prompt").apply {
+                    setSpan(ForegroundColorSpan(ERROR_TEXT), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else prompt
+                gravity = Gravity.CENTER
+                textSize = 14f
+                setTextColor(TEXT_PRIMARY)
+            }, row())
+            val yes = satisfactionChoice(solvedItem?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved", true)
+            val no = satisfactionChoice(solvedItem?.optString("unsolved_label")?.takeIf { it.isNotBlank() } ?: "Not solved", false)
+            fun select(value: Boolean) {
+                solvedValue = if (solvedValue == value) null else value
+                yes.isSelected = solvedValue == true
+                no.isSelected = solvedValue == false
+                error.visibility = View.GONE
             }
-            yes.setOnClickListener { solvedValue = if (solvedValue == true) null else true; refresh() }
-            no.setOnClickListener { solvedValue = if (solvedValue == false) null else false; refresh() }
-            refresh()
-            box.addView(LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; addView(yes); addView(no) })
+            yes.setOnClickListener { select(true) }
+            no.setOnClickListener { select(false) }
+            box.addView(LinearLayout(this).apply {
+                isBaselineAligned = false
+                addView(yes, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT, 1f))
+                addView(no, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT, 1f).apply { marginStart = dp(12) })
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            if (ratingEnabled) box.addView(divider(), row(10).apply { height = dp(1) })
         }
 
         var ratingValue: Int? = if (ratingItem?.optString("default_select") == "five_stars") 5 else null
-        val ratingLabels = ratingItem?.optJSONObject("labels")
-        val ratingCaption = TextView(this)
-        val remarkHint = TextView(this).apply { textSize = 13f }
-        val remark = EditText(this).apply {
-            hint = remarkPlaceholder
+        val remark = if (remarkEnabled) EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            gravity = Gravity.TOP or Gravity.START
+            textSize = 14f
+            setTextColor(TEXT_PRIMARY)
+            setHintTextColor(TEXT_MUTED)
+            background = rounded(Color.WHITE, BORDER, dp(1), dp(10).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = dp(72)
             maxLines = 4
             filters = arrayOf(android.text.InputFilter.LengthFilter(500))
-        }
+        } else null
         val levelsJson = remarkItem?.optJSONArray("required_rating_levels")
         val lowRatingLevels = (0 until (levelsJson?.length() ?: 0)).mapNotNull { levelsJson?.optInt(it) }
         val remarkRequiredNow = {
@@ -519,54 +627,112 @@ class HermesLiveChatActivity : Activity() {
                 (remarkRequired ||
                     (ratingEnabled && requireOnLowRating && selected != null && lowRatingLevels.contains(selected)))
         }
-        val refreshRemarkHint = {
-            remarkHint.text = remarkPlaceholder + if (remarkRequiredNow()) " (required)" else ""
-        }
-        // 星级与备注提示互相依赖：用局部 lambda 变量承载刷新，避免前向引用未初始化的属性。
-        val starButtons = (1..5).map { Button(this).apply { text = "☆"; textSize = 22f } }
-        val refreshStars: () -> Unit = {
-            starButtons.forEachIndexed { index, button ->
-                val value = index + 1
-                button.text = if (value <= (ratingValue ?: 0)) "★" else "☆"
-            }
-            ratingCaption.text = ratingValue?.let { ratingLabels?.optString("$it")?.takeIf { label -> label.isNotBlank() } ?: "$it stars" } ?: "Tap a star to rate"
-            refreshRemarkHint()
+        fun refreshRemarkHint() {
+            remark?.hint = remarkPlaceholder + if (remarkRequiredNow()) " (required)" else ""
         }
         if (ratingEnabled) {
-            // 星级即使必填也不展示红色 *，按需求以引导文案提示。
-            val stars = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            starButtons.forEachIndexed { index, button ->
-                val value = index + 1
-                button.setOnClickListener { ratingValue = if (ratingValue == value) null else value; refreshStars() }
-                stars.addView(button)
+            val ratingLabels = ratingItem?.optJSONObject("labels")
+            val caption = TextView(this).apply {
+                gravity = Gravity.CENTER
+                setTextColor(TEXT_SECONDARY)
+                textSize = 13f
             }
-            box.addView(stars); box.addView(ratingCaption)
+            val stars = LinearLayout(this).apply { gravity = Gravity.CENTER }
+            val buttons = (1..5).map { value ->
+                ImageButton(this, null, 0).apply {
+                    contentDescription = "$value out of 5 stars"
+                    isFocusable = true
+                    background = RippleDrawable(iconRipple, null, rounded(Color.WHITE, radius = dp(20).toFloat()))
+                    setImageResource(android.R.drawable.btn_star_big_on)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setPadding(dp(6), dp(10), dp(6), dp(10))
+                    stars.addView(this, LinearLayout.LayoutParams(dp(40), dp(48), 1f))
+                }
+            }
+            fun refreshStars() {
+                buttons.forEachIndexed { index, button ->
+                    button.isSelected = ratingValue == index + 1
+                    button.setColorFilter(if (index < (ratingValue ?: 0)) 0xfffbbf24.toInt() else 0xffcbd5e1.toInt())
+                }
+                caption.text = ratingValue?.let {
+                    ratingLabels?.optString("$it")?.takeIf { label -> label.isNotBlank() } ?: "$it stars"
+                } ?: "Tap a star to rate"
+            }
+            buttons.forEachIndexed { index, button ->
+                val value = index + 1
+                button.setOnClickListener {
+                    ratingValue = if (ratingValue == value) null else value
+                    refreshStars()
+                    refreshRemarkHint()
+                    error.visibility = View.GONE
+                }
+            }
+            refreshStars()
+            box.addView(stars, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (solvedEnabled) topMargin = dp(4)
+            })
+            box.addView(caption, row())
         }
-        if (remarkEnabled) {
-            box.addView(remarkHint); box.addView(remark)
+        if (remark != null) {
+            refreshRemarkHint()
+            val counter = TextView(this).apply {
+                text = "0/500"
+                gravity = Gravity.END
+                textSize = 12f
+                setTextColor(TEXT_SECONDARY)
+            }
+            remark.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    counter.text = "${s?.length ?: 0}/500"
+                    error.visibility = View.GONE
+                }
+            })
+            box.addView(remark, row(if (solvedEnabled || ratingEnabled) 14 else 0))
+            box.addView(counter, row(4))
         }
-        refreshStars()
 
-        val error = TextView(this).apply { setTextColor(Color.RED) }
-        val submit = Button(this).apply { text = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: "Submit" }
-        val skip = Button(this).apply { text = "Not now" }
-        box.addView(error); box.addView(submit); box.addView(skip)
+        val submitLabel = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: "Submit"
+        val submit = satisfactionButton(submitLabel, rounded(PRIMARY, radius = dp(32).toFloat()), inset = 4).apply {
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        box.addView(error, row(8))
+        box.addView(submit, row(10))
+        val sheet = ScrollView(this).apply {
+            background = rounded(Color.WHITE, radius = dp(14).toFloat())
+            clipToOutline = true
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(header, row())
+                addView(divider(), MATCH_PARENT, dp(1))
+                addView(box, row())
+            }, MATCH_PARENT, WRAP_CONTENT)
+        }
+        fun showError(message: String) {
+            error.text = message
+            error.visibility = View.VISIBLE
+            sheet.post { sheet.smoothScrollTo(0, box.top + submit.top - error.height) }
+        }
 
         submit.setOnClickListener {
-            val text = remark.text.toString().trim()
+            val text = remark?.text?.toString()?.trim().orEmpty()
             if (solvedEnabled && solvedRequired && solvedValue == null) {
-                error.text = "Please select whether your issue was resolved"; return@setOnClickListener
+                showError("Please select whether your issue was resolved"); return@setOnClickListener
             }
             if (ratingEnabled && ratingRequired && ratingValue == null) {
-                error.text = "Please select a rating"; return@setOnClickListener
+                showError("Please select a rating"); return@setOnClickListener
             }
             if (remarkEnabled && remarkRequired && text.isEmpty()) {
-                error.text = "Please enter your feedback"; return@setOnClickListener
+                showError("Please enter your feedback"); return@setOnClickListener
             }
             if (remarkRequiredNow() && text.isEmpty()) {
-                error.text = "Please tell us why you chose this rating"; return@setOnClickListener
+                showError("Please tell us why you chose this rating"); return@setOnClickListener
             }
-            submit.isEnabled = false; error.text = ""
+            submit.isEnabled = false
+            submit.alpha = 0.6f
+            error.visibility = View.GONE
             scope.launch {
                 runCatching {
                     HermesLiveChat.submitSatisfaction(
@@ -578,7 +744,8 @@ class HermesLiveChatActivity : Activity() {
                     renderSatisfaction(conversation, result, false)
                 }.onFailure { failure ->
                     submit.isEnabled = true
-                    error.text = failure.message ?: "Submission failed"
+                    submit.alpha = 1f
+                    showError(failure.message ?: "Submission failed")
                 }
             }
         }
@@ -587,12 +754,22 @@ class HermesLiveChatActivity : Activity() {
             scope.launch {
                 runCatching { HermesLiveChat.skipSatisfaction(conversation.uuid) }
                     .onSuccess { result -> dialog.dismiss(); renderSatisfaction(conversation, result, false) }
-                    .onFailure { failure -> skip.isEnabled = true; error.text = failure.message ?: "Could not skip evaluation" }
+                    .onFailure { failure -> skip.isEnabled = true; showError(failure.message ?: "Could not skip evaluation") }
             }
         }
-        dialog.setContentView(ScrollView(this).apply { addView(box) })
+        dialog.setContentView(FrameLayout(this).apply {
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            addView(sheet, MATCH_PARENT, WRAP_CONTENT)
+        })
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(0.45f)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
+        }
         dialog.show()
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.window?.setLayout(MATCH_PARENT, WRAP_CONTENT)
     }
 
     private fun loadWelcome() {

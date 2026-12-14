@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart' show MaterialApp, SizedBox, TextField;
+import 'package:flutter/material.dart' show MaterialApp, Size, SizedBox, TextField;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_livechat/hermes_livechat.dart';
 import 'package:hermes_livechat/src/internal/api_client.dart';
@@ -658,7 +658,7 @@ void main() {
           await tester.tap(find.text('Rate this service'));
           await tester.pumpAndSettle();
           expect(find.text('Review A'), findsOneWidget);
-          await tester.tap(find.text(status == 'skipped' ? 'Not now' : 'Submit'));
+          await tester.tap(status == 'skipped' ? find.byTooltip('Not now') : find.text('Submit'));
           await tester.pumpAndSettle();
           publish(_thread('A', ratingStatus: status));
           await tester.pumpAndSettle();
@@ -684,10 +684,55 @@ void main() {
         publish(_thread('A', ratingStatus: 'evaluated'));
         await tester.pumpAndSettle();
         expect(find.text('Review B'), findsOneWidget);
-        await tester.tap(find.text('Not now'));
+        await tester.tap(find.byTooltip('Not now'));
         await tester.pumpAndSettle();
         expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
         expect(store._stored?.lastConversationId, isNull);
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('long options and a rating-dependent remark remain usable on narrow screens', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 568));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await open(tester, [_thread('B')]);
+      try {
+        publish(const Conversation(
+          uuid: 'B', status: 'closed', channelType: 'app', channelId: 'app_xxx',
+          satisfaction: ConversationSatisfaction(
+            status: 'pending',
+            formConfig: SatisfactionFormConfig(
+              modalTitle: '请对本次服务进行评价',
+              solvedItem: {
+                'enabled': true, 'required': true, 'prompt': '您的问题是否已解决？',
+                'solved_label': '问题已经完全解决了', 'unsolved_label': '问题仍然没有解决',
+              },
+              ratingItem: {'enabled': true, 'default_select': 'five_stars', 'labels': {'5': '非常满意'}},
+              remarkItem: {
+                'enabled': true, 'placeholder': '请输入建议',
+                'require_on_low_rating': true, 'required_rating_levels': [5],
+              },
+              submitButtonText: '提交',
+            ),
+          ),
+        ),);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('问题已经完全解决了'));
+        await tester.pumpAndSettle();
+        final remark = find.byWidgetPredicate((widget) => widget is TextField && widget.maxLength == 500);
+        expect(tester.getCenter(find.text('非常满意')).dy, lessThan(tester.getTopLeft(remark).dy));
+        expect(tester.widget<TextField>(remark).decoration?.hintText, contains('required'));
+        await tester.tap(find.text('提交'));
+        await tester.pumpAndSettle();
+        expect(api.satisfactionActions, isEmpty);
+        await tester.enterText(remark, '非常感谢');
+        await tester.pumpAndSettle();
+        expect(find.text('4/500'), findsOneWidget);
+        await tester.ensureVisible(find.text('提交'));
+        await tester.tap(find.text('提交'));
+        await tester.pumpAndSettle();
+        expect(api.satisfactionActions, ['submit:B']);
       } finally {
         await close(tester);
       }
