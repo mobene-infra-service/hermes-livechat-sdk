@@ -725,7 +725,19 @@ class _HermesLiveChatPageState extends State<HermesLiveChatPage> {
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor ?? Colors.black54,
       isScrollControlled: true,
-      builder: (_) => _SatisfactionSheet(client: _client, conversationId: id, satisfaction: sat),
+      useSafeArea: true,
+      showDragHandle: false,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      // The navigator is above the chat page's local Theme.
+      builder: (_) => Theme(
+        data: hermesChatTheme(),
+        child: _SatisfactionSheet(
+          client: _client,
+          conversationId: id,
+          satisfaction: sat,
+        ),
+      ),
     );
     _satisfactionRoute = route;
     final result = await navigator.push(route);
@@ -850,6 +862,20 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     super.dispose();
   }
 
+  bool get _ratingRequiresRemark {
+    final config = widget.satisfaction.formConfig;
+    final item = config?.remarkItem;
+    if (rating == null || config?.ratingItem?['enabled'] != true ||
+        item?['enabled'] != true || item?['required'] == true ||
+        item?['require_on_low_rating'] != true) {
+      return false;
+    }
+    final levels = item?['required_rating_levels'] as List?;
+    return levels?.any(
+      (value) => (value is num ? value.toInt() : int.tryParse('$value')) == rating,
+    ) ?? false;
+  }
+
   Future<void> _submit() async {
     final config = widget.satisfaction.formConfig;
     final solvedItem = config?.solvedItem;
@@ -868,14 +894,7 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
       setState(() => error = 'Please enter your feedback');
       return;
     }
-    final requiredLevels = (remarkItem?['required_rating_levels'] as List?)?.map((value) => value is num ? value.toInt() : int.tryParse('$value')).whereType<int>().toList() ?? const <int>[];
-    if (remarkItem?['enabled'] == true &&
-        remarkItem?['required'] != true &&
-        ratingItem?['enabled'] == true &&
-        remarkItem?['require_on_low_rating'] == true &&
-        rating != null &&
-        requiredLevels.contains(rating) &&
-        text.isEmpty) {
+    if (text.isEmpty && _ratingRequiresRemark) {
       setState(() => error = 'Please tell us why you chose this rating');
       return;
     }
@@ -923,90 +942,197 @@ class _SatisfactionSheetState extends State<_SatisfactionSheet> {
     }
   }
 
+  Widget _solvedOption(bool value, String label) {
+    final colors = Theme.of(context).colorScheme;
+    final selected = solved == value;
+    return Semantics(
+      selected: selected,
+      child: OutlinedButton.icon(
+        onPressed: submitting ? null : () => setState(() => solved = selected ? null : value),
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(92, 34),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          shape: const StadiumBorder(),
+          side: BorderSide(color: selected ? colors.primary : HermesChatPalette.botBubbleBorder),
+          foregroundColor: selected ? colors.primary : colors.onSurface,
+          backgroundColor: selected ? colors.primary.withValues(alpha: 0.08) : colors.surface,
+          textStyle: Theme.of(context).textTheme.labelLarge,
+        ),
+        icon: Icon(value ? Icons.thumb_up_outlined : Icons.thumb_down_outlined, size: 16),
+        label: Text(label, textAlign: TextAlign.center),
+      ),
+    );
+  }
+
+  Widget _stars(Map<String, Object?> item) {
+    final colors = Theme.of(context).colorScheme;
+    final labels = item['labels'] as Map?;
+    final label = labels?['$rating'] ?? labels?[rating] ?? '$rating stars';
+    return Column(
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 190),
+          child: Row(
+            children: [
+              for (var star = 1; star <= 5; star++)
+                Expanded(
+                  child: IconButton(
+                    tooltip: '$star / 5',
+                    isSelected: rating == star,
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(Icons.star_rounded),
+                    iconSize: 26,
+                    color: star <= (rating ?? 0)
+                        ? colors.tertiary
+                        : colors.onSurfaceVariant.withValues(alpha: 0.35),
+                    onPressed: submitting ? null : () => setState(() => rating = rating == star ? null : star),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Text(
+          rating == null ? 'Tap a star to rate' : '$label',
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+        ),
+      ],
+    );
+  }
+
+  Widget _remarkField(Map<String, Object?> item) {
+    final theme = Theme.of(context);
+    final placeholder = item['placeholder'] ?? 'Share your feedback';
+    final required = item['required'] == true || _ratingRequiresRemark;
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: const BorderSide(color: HermesChatPalette.botBubbleBorder),
+    );
+    return TextField(
+      controller: remark,
+      enabled: !submitting,
+      maxLength: 500,
+      maxLines: 3,
+      style: theme.textTheme.bodyMedium,
+      decoration: InputDecoration(
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        hintText: required ? '$placeholder (required)' : '$placeholder',
+        hintMaxLines: 8,
+        hintStyle: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+        border: border,
+        enabledBorder: border,
+        focusedBorder: border.copyWith(borderSide: BorderSide(color: theme.colorScheme.primary)),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final config = widget.satisfaction.formConfig;
     final solvedItem = config?.solvedItem;
     final ratingItem = config?.ratingItem;
     final remarkItem = config?.remarkItem;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final ratingLabels = (ratingItem?['labels'] as Map?)?.map((key, value) => MapEntry('$key', '$value')) ?? const <String, String>{};
+    final showSolved = solvedItem?['enabled'] == true;
+    final showRating = ratingItem?['enabled'] == true;
+    final showRemark = remarkItem?['enabled'] == true;
+    final form = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (showSolved) ...[
+          Text.rich(
+            TextSpan(
+              children: [
+                if (solvedItem?['required'] == true)
+                  TextSpan(text: '* ', style: TextStyle(color: colors.error)),
+                TextSpan(text: '${solvedItem?['prompt'] ?? ''}'),
+              ],
+            ),
+            style: theme.textTheme.titleSmall,
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 12,
+            children: [
+              _solvedOption(true, '${solvedItem?['solved_label'] ?? 'Solved'}'),
+              _solvedOption(false, '${solvedItem?['unsolved_label'] ?? 'Not solved'}'),
+            ],
+          ),
+        ],
+        if (showSolved && showRating)
+          const Divider(height: 16, color: HermesChatPalette.botBubbleBorder),
+        if (showRating) _stars(ratingItem!),
+        if (showRemark) ...[
+          if (showSolved || showRating) const SizedBox(height: 14),
+          _remarkField(remarkItem!),
+        ],
+        if (showSolved || showRating || showRemark) const SizedBox(height: 10),
+        if (error != null) ...[
+          Text(error!, style: theme.textTheme.bodyMedium?.copyWith(color: colors.error)),
+          const SizedBox(height: 8),
+        ],
+        FilledButton(
+          onPressed: submitting ? null : _submit,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 40),
+            shape: const StadiumBorder(),
+          ),
+          child: Text(
+            submitting ? 'Submitting…' : (config?.submitButtonText ?? 'Submit'),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ],
+    );
     return PopScope(
       canPop: !submitting,
       child: Padding(
-      padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(config?.modalTitle ?? 'Rate this service', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 16),
-            if (solvedItem?['enabled'] == true) ...[
-              Text('${solvedItem?['prompt'] ?? ''}', style: Theme.of(context).textTheme.bodyMedium),
-              const SizedBox(height: 8),
-              Row(children: [
-                Expanded(
-                  child: ChoiceChip(
-                    label: Text('${solvedItem?['solved_label'] ?? 'Solved'}'),
-                    selected: solved == true,
-                    onSelected: (_) => setState(() => solved = solved == true ? null : true),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ChoiceChip(
-                    label: Text('${solvedItem?['unsolved_label'] ?? 'Not solved'}'),
-                    selected: solved == false,
-                    onSelected: (_) => setState(() => solved = solved == false ? null : false),
-                  ),
-                ),
-              ],
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (ratingItem?['enabled'] == true) ...[
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: SafeArea(
+          minimum: const EdgeInsets.all(10),
+          child: Material(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (var star = 1; star <= 5; star++)
-                    IconButton(
-                      icon: Icon(star <= (rating ?? 0) ? Icons.star : Icons.star_border),
-                      onPressed: () => setState(() => rating = rating == star ? null : star), 
+                  Padding(
+                    padding: const EdgeInsets.only(left: 16, right: 2),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            config?.modalTitle ?? 'Rate this service',
+                            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Not now',
+                          icon: const Icon(Icons.close, size: 20),
+                          color: colors.onSurfaceVariant,
+                          onPressed: submitting ? null : _skip,
+                        ),
+                      ],
                     ),
+                  ),
+                  const Divider(height: 1, color: HermesChatPalette.botBubbleBorder),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+                    child: form,
+                  ),
                 ],
               ),
-              Text(
-                rating == null ? 'Tap a star to rate' : (ratingLabels['$rating'] ?? '$rating stars'),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (remarkItem?['enabled'] == true)
-              TextField(
-                controller: remark,
-                maxLength: 500,
-                maxLines: 4,
-                decoration: InputDecoration(
-                  hintText: '${remarkItem?['placeholder'] ?? 'Share your feedback'}',
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-            if (error != null) ...[
-              Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-              const SizedBox(height: 8),
-            ],
-            FilledButton(
-              onPressed: submitting ? null : _submit,
-              child: Text(submitting ? 'Submitting…' : (config?.submitButtonText ?? 'Submit')),
             ),
-            TextButton(
-              onPressed: submitting ? null : _skip,
-              child: const Text('Not now'),
-            ),
-          ],
+          ),
         ),
-      ),
       ),
     );
   }

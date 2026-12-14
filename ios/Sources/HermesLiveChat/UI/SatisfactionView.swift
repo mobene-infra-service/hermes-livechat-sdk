@@ -58,15 +58,17 @@ final class SatisfactionCardView: UIView {
 }
 
 final class SatisfactionSheetViewController: UIViewController, UITextViewDelegate {
-    private let value: ConversationSatisfaction
+    private let config: SatisfactionFormConfig
+    private let remarkLimit = 500
     private let submit: (Bool?, Int?, String?) async throws -> ConversationSatisfaction
     private let skip: () async -> Void
     private let panel = UIView()
     private let scroll = UIScrollView()
     private let content = UIStackView()
-    private let solvedPromptLabel = UILabel()
+    private let submitButton = UIButton(type: .system)
     private let ratingLabel = UILabel()
-    private let remarkPromptLabel = UILabel()
+    private let placeholder = UILabel()
+    private let countLabel = UILabel()
     private let errorLabel = UILabel()
     private let remark = UITextView()
     private var solvedTrueButton: UIButton?
@@ -74,12 +76,14 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
     private var starButtons: [UIButton] = []
     private var selectedSolved: Bool?
     private var selectedRating: Int?
-    private var panelBottom: NSLayoutConstraint!
-    private var keyboardObserver: NSObjectProtocol?
+    private var lastScrollSize = CGSize.zero
+    private var canSwipeToClose = false
     private var loading = false
 
     init(value: ConversationSatisfaction, submit: @escaping (Bool?, Int?, String?) async throws -> ConversationSatisfaction, skip: @escaping () async -> Void) {
-        self.value = value; self.submit = submit; self.skip = skip
+        config = value.formConfig ?? SatisfactionFormConfig()
+        self.submit = submit
+        self.skip = skip
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -89,80 +93,178 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor.black.withAlphaComponent(0.42)
-        let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped(_:))); tap.cancelsTouchesInView = false; view.addGestureRecognizer(tap)
-        panel.backgroundColor = .systemBackground; panel.layer.cornerRadius = 22; panel.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        panel.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(panel)
-        panelBottom = panel.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: view.leadingAnchor), panel.trailingAnchor.constraint(equalTo: view.trailingAnchor), panelBottom,
-            // 长表单不能顶到安全区之外；超出时由内部 UIScrollView 滚动。
-            panel.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor, constant: 60)
-        ])
-        content.axis = .vertical; content.spacing = 14; content.translatesAutoresizingMaskIntoConstraints = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false; scroll.alwaysBounceVertical = true; scroll.addSubview(content); panel.addSubview(scroll)
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: panel.topAnchor, constant: 18),
-            scroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 18),
-            scroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -18),
-            scroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12),
-            content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
-            content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor)
-        ])
+        let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped(_:)))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+
+        panel.backgroundColor = Palette.surface
+        panel.layer.cornerRadius = 14
+        panel.clipsToBounds = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+        scroll.delegate = self
+        scroll.keyboardDismissMode = .interactive
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.alwaysBounceVertical = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(scroll)
+
         buildForm()
-        keyboardObserver = NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] n in self?.keyboardChanged(n) }
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:))); panel.addGestureRecognizer(pan)
+        let stack = UIStackView(arrangedSubviews: [makeHeader(), separator(), content])
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+
+        // 短表单按内容收高；键盘或小屏限制高度时只缩小滚动窗口，不压缩表单。
+        let fit = scroll.heightAnchor.constraint(equalTo: stack.heightAnchor)
+        fit.priority = .defaultLow
+        let safe = view.safeAreaLayoutGuide
+        let guide = scroll.contentLayoutGuide
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
+            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -10),
+            panel.topAnchor.constraint(greaterThanOrEqualTo: safe.topAnchor, constant: 10),
+            panel.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10),
+            scroll.topAnchor.constraint(equalTo: panel.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: guide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+            fit
+        ])
     }
 
-    override func viewSafeAreaInsetsDidChange() {
-        super.viewSafeAreaInsetsDidChange()
-        // viewDidLoad 阶段安全区尚未生效，这里补齐底部 Home Indicator 的内边距。
-        scroll.contentInset.bottom = view.safeAreaInsets.bottom
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard scroll.bounds.size != lastScrollSize else { return }
+        lastScrollSize = scroll.bounds.size
+        if remark.isFirstResponder {
+            let field = remark.convert(remark.bounds, to: scroll)
+            let footer = field.union(submitButton.convert(submitButton.bounds, to: scroll))
+            scroll.scrollRectToVisible(footer.height <= scroll.bounds.height ? footer : field, animated: false)
+        }
     }
 
-    deinit { if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) } }
+    private func makeHeader() -> UIStackView {
+        let title = UILabel()
+        title.text = config.modalTitle
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.textColor = Palette.textPrimary
+        title.numberOfLines = 0
+        title.accessibilityTraits = .header
+        let close = UIButton(type: .system)
+        close.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14)), for: .normal)
+        close.tintColor = Palette.textMuted
+        close.accessibilityLabel = "Close"
+        close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        close.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        close.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        let header = UIStackView(arrangedSubviews: [title, close])
+        header.alignment = .center
+        header.isLayoutMarginsRelativeArrangement = true
+        header.directionalLayoutMargins = .init(top: 1, leading: 16, bottom: 1, trailing: 0)
+        return header
+    }
+
+    private func separator() -> UIView {
+        let line = UIView()
+        line.backgroundColor = Palette.botBubbleBorder
+        line.heightAnchor.constraint(equalToConstant: 1 / max(1, traitCollection.displayScale)).isActive = true
+        return line
+    }
 
     private func buildForm() {
-        let config = value.formConfig ?? SatisfactionFormConfig()
-        let title = UILabel(); title.text = config.modalTitle; title.font = .preferredFont(forTextStyle: .title2); title.numberOfLines = 0
-        let close = UIButton(type: .system); close.setTitle("×", for: .normal); close.titleLabel?.font = .systemFont(ofSize: 28); close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside); close.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        let header = UIStackView(arrangedSubviews: [title, close]); header.axis = .horizontal; header.alignment = .top; header.spacing = 8; content.addArrangedSubview(header)
+        content.axis = .vertical
+        content.spacing = 14
+        content.isLayoutMarginsRelativeArrangement = true
+        content.directionalLayoutMargins = .init(top: 14, leading: 16, bottom: 16, trailing: 16)
         if let item = config.solvedItem, item.enabled {
-            solvedPromptLabel.text = (item.required ? "* " : "") + item.prompt; solvedPromptLabel.numberOfLines = 0; content.addArrangedSubview(solvedPromptLabel)
-            let row = UIStackView(); row.spacing = 8; row.distribution = .fillEqually
-            let yes = optionButton(item.solvedLabel, solved: true)
-            let no = optionButton(item.unsolvedLabel, solved: false)
-            solvedTrueButton = yes; solvedFalseButton = no
-            row.addArrangedSubview(yes); row.addArrangedSubview(no); content.addArrangedSubview(row)
-            refreshSolvedSelection()
+            addSolvedChoices(item)
         }
         if let item = config.ratingItem, item.enabled {
-            let prompt = UILabel(); prompt.text = "Rating"; prompt.font = .preferredFont(forTextStyle: .headline); content.addArrangedSubview(prompt)
-            let row = UIStackView(); row.distribution = .fillEqually
-            for index in 1...5 {
-                let b = UIButton(type: .system); b.tag = index; b.setTitle("☆", for: .normal); b.titleLabel?.font = .systemFont(ofSize: 28); b.addTarget(self, action: #selector(ratingTapped(_:)), for: .touchUpInside); row.addArrangedSubview(b); starButtons.append(b)
+            if config.solvedItem?.enabled == true {
+                let line = separator()
+                content.addArrangedSubview(line)
+                content.setCustomSpacing(8, after: line)
             }
-            content.addArrangedSubview(row); ratingLabel.textColor = .secondaryLabel; content.addArrangedSubview(ratingLabel)
-            if item.defaultSelect == "five_stars" { selectedRating = 5 }
-            refreshRatingSelection()
+            addStars(item)
         }
-        if let item = config.remarkItem, item.enabled {
-            remarkPromptLabel.textColor = .secondaryLabel; remarkPromptLabel.numberOfLines = 0; content.addArrangedSubview(remarkPromptLabel); updateRemarkPrompt()
-            remark.delegate = self; remark.layer.borderWidth = 1; remark.layer.borderColor = UIColor.separator.cgColor; remark.layer.cornerRadius = 8; remark.font = .preferredFont(forTextStyle: .body); remark.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8); remark.heightAnchor.constraint(equalToConstant: 100).isActive = true; content.addArrangedSubview(remark)
+        if config.remarkItem?.enabled == true {
+            addRemark()
         }
-        errorLabel.textColor = .systemRed; errorLabel.numberOfLines = 0; content.addArrangedSubview(errorLabel)
-        let button = UIButton(type: .system); button.setTitle(config.submitButtonText, for: .normal); button.titleLabel?.font = .preferredFont(forTextStyle: .headline); button.addTarget(self, action: #selector(submitTapped), for: .touchUpInside); content.addArrangedSubview(button)
+
+        errorLabel.font = .preferredFont(forTextStyle: .footnote)
+        errorLabel.textColor = Palette.errorText
+        errorLabel.numberOfLines = 0
+        errorLabel.textAlignment = .center
+        errorLabel.isHidden = true
+        content.addArrangedSubview(errorLabel)
+
+        var style = UIButton.Configuration.filled()
+        style.title = config.submitButtonText
+        style.titleLineBreakMode = .byCharWrapping
+        style.cornerStyle = .capsule
+        style.baseBackgroundColor = Palette.primary
+        style.baseForegroundColor = Palette.onPrimary
+        style.background.backgroundInsets = .init(top: 2, leading: 0, bottom: 2, trailing: 0)
+        submitButton.configuration = style
+        submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        submitButton.addTarget(self, action: #selector(submitTapped), for: .touchUpInside)
+        content.addArrangedSubview(submitButton)
+    }
+
+    // 外层占满正文宽度，内层按按钮内容居中，长文案可在可用宽度内换行。
+    private func addCenteredRow(_ buttons: [UIButton], spacing: CGFloat, bottomSpacing: CGFloat) {
+        let row = UIStackView(arrangedSubviews: buttons)
+        row.distribution = .fillEqually
+        row.spacing = spacing
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let group = UIStackView(arrangedSubviews: [row])
+        group.axis = .vertical
+        group.alignment = .center
+        content.addArrangedSubview(group)
+        content.setCustomSpacing(bottomSpacing, after: group)
+    }
+
+    private func addSolvedChoices(_ item: SatisfactionSolvedItem) {
+        let prompt = UILabel()
+        prompt.textColor = Palette.textPrimary
+        prompt.font = .systemFont(ofSize: 14, weight: .medium)
+        prompt.textAlignment = .center
+        prompt.numberOfLines = 0
+        let text = NSMutableAttributedString(string: item.required ? "* " : "", attributes: [.foregroundColor: Palette.errorText])
+        text.append(NSAttributedString(string: item.prompt))
+        prompt.attributedText = text
+        content.addArrangedSubview(prompt)
+        content.setCustomSpacing(6, after: prompt)
+
+        let yes = optionButton(item.solvedLabel, solved: true)
+        let no = optionButton(item.unsolvedLabel, solved: false)
+        solvedTrueButton = yes
+        solvedFalseButton = no
+        addCenteredRow([yes, no], spacing: 12, bottomSpacing: 9)
+        refreshSolvedSelection()
     }
 
     private func optionButton(_ title: String, solved: Bool) -> UIButton {
-        let b = UIButton(type: .system)
-        b.setTitle(title, for: .normal)
-        b.tag = solved ? 1 : 0
-        b.layer.cornerRadius = 8
-        b.layer.borderWidth = 1
-        b.layer.borderColor = UIColor.separator.cgColor
-        b.addTarget(self, action: #selector(solvedTapped(_:)), for: .touchUpInside)
-        return b
+        var style = UIButton.Configuration.plain()
+        style.buttonSize = .small
+        style.title = title
+        style.titleLineBreakMode = .byCharWrapping
+        style.image = UIImage(systemName: solved ? "hand.thumbsup" : "hand.thumbsdown")
+        style.imagePadding = 6
+        style.cornerStyle = .capsule
+        style.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 14)
+        style.background.backgroundInsets = .init(top: 5, leading: 0, bottom: 5, trailing: 0)
+        style.background.strokeWidth = 1
+        let button = UIButton(configuration: style)
+        button.tag = solved ? 1 : 0
+        button.addTarget(self, action: #selector(solvedTapped(_:)), for: .touchUpInside)
+        return button
     }
 
     @objc private func solvedTapped(_ sender: UIButton) {
@@ -175,10 +277,36 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
         for (button, value) in [(solvedTrueButton, true), (solvedFalseButton, false)] {
             guard let button else { continue }
             let selected = selectedSolved == value
-            button.backgroundColor = selected ? UIColor.systemBlue.withAlphaComponent(0.12) : .clear
-            button.layer.borderColor = selected ? UIColor.systemBlue.cgColor : UIColor.separator.cgColor
+            var style = button.configuration
+            style?.baseForegroundColor = selected ? Palette.primary : Palette.textSecondary
+            style?.background.backgroundColor = selected ? Palette.primary.withAlphaComponent(0.1) : .clear
+            style?.background.strokeColor = selected ? Palette.primary : Palette.botBubbleBorder
+            button.configuration = style
             button.accessibilityTraits = selected ? [.button, .selected] : .button
         }
+    }
+
+    private func addStars(_ item: SatisfactionRatingItem) {
+        let star = UIImage(systemName: "star.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22))
+        for index in 1...5 {
+            let button = UIButton(type: .system)
+            button.tag = index
+            button.setImage(star, for: .normal)
+            button.accessibilityLabel = item.labels[String(index)] ?? "\(index) stars"
+            button.addTarget(self, action: #selector(ratingTapped(_:)), for: .touchUpInside)
+            starButtons.append(button)
+        }
+        let width = starButtons[0].widthAnchor.constraint(equalToConstant: 38)
+        width.priority = .defaultHigh
+        width.isActive = true
+        addCenteredRow(starButtons, spacing: 0, bottomSpacing: 0)
+        ratingLabel.textColor = Palette.textSecondary
+        ratingLabel.font = .systemFont(ofSize: 13)
+        ratingLabel.numberOfLines = 0
+        ratingLabel.textAlignment = .center
+        content.addArrangedSubview(ratingLabel)
+        if item.defaultSelect == "five_stars" { selectedRating = 5 }
+        refreshRatingSelection()
     }
 
     @objc private func ratingTapped(_ sender: UIButton) {
@@ -190,33 +318,117 @@ final class SatisfactionSheetViewController: UIViewController, UITextViewDelegat
     private func refreshRatingSelection() {
         for button in starButtons {
             let filled = button.tag <= (selectedRating ?? 0)
-            button.setTitle(filled ? "★" : "☆", for: .normal)
+            button.tintColor = filled ? Palette.statusConnecting : Palette.textMuted.withAlphaComponent(0.45)
             button.accessibilityTraits = selectedRating == button.tag ? [.button, .selected] : .button
         }
-        ratingLabel.text = selectedRating.map { value.formConfig?.ratingItem?.labels[String($0)] ?? "\($0) stars" } ?? "Tap a star to rate"
+        ratingLabel.text = selectedRating.map { config.ratingItem?.labels[String($0)] ?? "\($0) stars" } ?? "Tap a star to rate"
+    }
+
+    private func addRemark() {
+        remark.delegate = self
+        remark.backgroundColor = Palette.surface
+        remark.textColor = Palette.textPrimary
+        remark.tintColor = Palette.primary
+        remark.layer.borderWidth = 1
+        remark.layer.borderColor = Palette.botBubbleBorder.cgColor
+        remark.layer.cornerRadius = 8
+        remark.font = .systemFont(ofSize: 14)
+        remark.textContainer.lineFragmentPadding = 0
+        remark.textContainerInset = .init(top: 8, left: 10, bottom: 8, right: 10)
+        content.addArrangedSubview(remark)
+        content.setCustomSpacing(4, after: remark)
+
+        placeholder.font = remark.font
+        placeholder.textColor = Palette.textMuted
+        placeholder.numberOfLines = 0
+        placeholder.isAccessibilityElement = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        remark.addSubview(placeholder)
+        let frame = remark.frameLayoutGuide
+        let height = remark.heightAnchor.constraint(equalToConstant: 72)
+        height.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            height, remark.heightAnchor.constraint(greaterThanOrEqualToConstant: 72),
+            placeholder.topAnchor.constraint(equalTo: frame.topAnchor, constant: 8),
+            placeholder.leadingAnchor.constraint(equalTo: frame.leadingAnchor, constant: 10),
+            placeholder.trailingAnchor.constraint(equalTo: frame.trailingAnchor, constant: -10),
+            placeholder.bottomAnchor.constraint(lessThanOrEqualTo: frame.bottomAnchor, constant: -8)
+        ])
+        updateRemarkPrompt()
+
+        countLabel.textAlignment = .right
+        countLabel.textColor = Palette.textMuted
+        countLabel.font = .systemFont(ofSize: 12)
+        countLabel.text = "0/\(remarkLimit)"
+        content.addArrangedSubview(countLabel)
+    }
+
+    private var remarkRequired: Bool {
+        guard let item = config.remarkItem, item.enabled else { return false }
+        return item.required || (item.requireOnLowRating && selectedRating.map { item.requiredRatingLevels.contains($0) } == true)
     }
 
     private func updateRemarkPrompt() {
-        guard let item = value.formConfig?.remarkItem, item.enabled else { return }
-        let ratingRequired = !item.required && item.requireOnLowRating && selectedRating.map { item.requiredRatingLevels.contains($0) } == true
-        remarkPromptLabel.text = item.placeholder + ((item.required || ratingRequired) ? " (required)" : "")
+        guard let item = config.remarkItem, item.enabled else { return }
+        placeholder.text = item.placeholder + (remarkRequired ? " (required)" : "")
+        remark.accessibilityLabel = placeholder.text
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        var count = textView.text.count
+        if count > remarkLimit && textView.markedTextRange == nil {
+            textView.text = String(textView.text.prefix(remarkLimit))
+            count = remarkLimit
+        }
+        placeholder.isHidden = count > 0
+        countLabel.text = "\(count)/\(remarkLimit)"
+    }
+
+    private func showError(_ message: String) {
+        errorLabel.text = message
+        errorLabel.isHidden = false
+        view.layoutIfNeeded()
+        let error = errorLabel.convert(errorLabel.bounds, to: scroll)
+        scroll.scrollRectToVisible(error.union(submitButton.convert(submitButton.bounds, to: scroll)), animated: true)
     }
 
     @objc private func submitTapped() {
         guard !loading else { return }
-        let config = value.formConfig
+        remark.resignFirstResponder()
         let text = remark.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if config?.solvedItem?.enabled == true && config?.solvedItem?.required == true && selectedSolved == nil { errorLabel.text = "Please select whether your issue was resolved"; return }
-        if config?.ratingItem?.enabled == true && config?.ratingItem?.required == true && selectedRating == nil { errorLabel.text = "Please select a rating"; return }
-        if config?.remarkItem?.enabled == true && config?.remarkItem?.required == true && text.isEmpty { errorLabel.text = "Please enter your feedback"; return }
-        if let item = config?.remarkItem, item.enabled, !item.required, item.requireOnLowRating, let rating = selectedRating, item.requiredRatingLevels.contains(rating), text.isEmpty { errorLabel.text = "Please tell us why you chose this rating"; return }
-        loading = true; errorLabel.text = nil
-        Task { do { _ = try await submit(selectedSolved, selectedRating, text.isEmpty ? nil : String(text.prefix(500))); await MainActor.run { self.dismiss(animated: true) } } catch { await MainActor.run { self.loading = false; self.errorLabel.text = (error as? HermesLiveChatException)?.message ?? "Unable to submit rating" } } }
+        if let item = config.solvedItem, item.enabled, item.required, selectedSolved == nil {
+            return showError("Please select whether your issue was resolved")
+        }
+        if let item = config.ratingItem, item.enabled, item.required, selectedRating == nil {
+            return showError("Please select a rating")
+        }
+        if remarkRequired && text.isEmpty {
+            return showError(config.remarkItem?.required == true ? "Please enter your feedback" : "Please tell us why you chose this rating")
+        }
+        loading = true
+        errorLabel.isHidden = true
+        Task { [selectedSolved, selectedRating] in
+            do {
+                _ = try await submit(selectedSolved, selectedRating, text.isEmpty ? nil : String(text.prefix(remarkLimit)))
+                dismiss(animated: true)
+            } catch {
+                loading = false
+                showError((error as? HermesLiveChatException)?.message ?? "Unable to submit rating")
+            }
+        }
     }
 
     @objc private func backgroundTapped(_ gesture: UITapGestureRecognizer) { guard !panel.frame.contains(gesture.location(in: view)) else { return }; closeTapped() }
     @objc private func closeTapped() { guard !loading else { return }; loading = true; Task { await skip(); await MainActor.run { self.dismiss(animated: true) } } }
-    @objc private func panned(_ gesture: UIPanGestureRecognizer) { let y = gesture.translation(in: view).y; if gesture.state == .ended && y > 100 { closeTapped() } }
-    private func keyboardChanged(_ n: Notification) { guard let frame = n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }; let overlap = max(0, view.bounds.maxY - view.convert(frame, from: nil).minY); panelBottom.constant = -overlap; UIView.animate(withDuration: 0.25) { self.view.layoutIfNeeded() } }
-    func textViewDidChange(_ textView: UITextView) { if textView.text.count > 500 { textView.text = String(textView.text.prefix(500)) } }
+
+    // 复用滚动手势，避免额外的面板 pan 抢走表单或输入框的滚动。
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        canSwipeToClose = scrollView === scroll && scrollView.contentOffset.y <= 0 && !remark.isFirstResponder
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if scrollView === scroll, canSwipeToClose, scrollView.panGestureRecognizer.translation(in: view).y > 100 {
+            closeTapped()
+        }
+    }
 }
