@@ -1,15 +1,16 @@
 package com.mobene.hermes.livechat.internal
 
+import com.mobene.hermes.livechat.HermesLiveChatError
+import com.mobene.hermes.livechat.HermesLiveChatException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * [MessageContentType] / [MessageSenderType] / [MessageDisplayRules] 的纯函数单元测试。
+ * 消息展示与聊天页语言的纯函数单元测试。
  *
  * 这些规则不依赖 Android 运行时（无 Context / 无 JSONObject / 无网络），可在本地 JVM 直接跑，
- * 覆盖「类型映射」「展示文案兜底」「是否渲染 markdown」三类核心业务规则。
  */
 class MessageContentTest {
 
@@ -76,5 +77,59 @@ class MessageContentTest {
         assertTrue(MessageDisplayRules.shouldRenderMarkdown(MessageSenderType.BOT))
         assertTrue(MessageDisplayRules.shouldRenderMarkdown(MessageSenderType.AGENT))
         assertTrue(MessageDisplayRules.shouldRenderMarkdown(MessageSenderType.SYSTEM))
+    }
+
+    @Test
+    fun `聊天语言_页面优先且地区和大小写归一化`() {
+        for (tag in listOf("zh", "zh-CN", " ZH_cn ", "zh-Hans", "zh_Hans_SG")) {
+            val language = ChatLanguage.resolve(tag, "es")
+            assertEquals("zh-CN", language.tag)
+            assertEquals("点击星星评分", language.ratingCaption(null, null))
+        }
+        val spanish = ChatLanguage.resolve(" eS-MX ", "zh-CN")
+        assertEquals("es", spanish.tag)
+        assertEquals("Toca una estrella para calificar", spanish.ratingCaption(null, null))
+        val english = ChatLanguage.resolve("EN_gb", "es")
+        assertEquals("en", english.tag)
+        assertEquals("Tap a star to rate", english.ratingCaption(null, null))
+    }
+
+    @Test
+    fun `聊天语言_无效页面语言尝试访客语言再回退英文`() {
+        for (tag in listOf(null, "  ", "fr-FR", "zh-Hant", "zh-TW", "english", "esp")) {
+            val language = ChatLanguage.resolve(tag, " Es_419 ")
+            assertEquals("Enviar", language.send)
+            assertEquals("Seleccione una calificación", language.ratingRequired)
+        }
+        assertEquals("在线客服", ChatLanguage.resolve(null, "zh").title(""))
+        assertEquals("Live chat", ChatLanguage.resolve(null, null).title(null))
+        assertEquals("Please explain this rating", ChatLanguage.resolve("de", "fr").ratingRemarkRequired)
+    }
+
+    @Test
+    fun `评价文案_保留自定义值且仅空白时使用界面语言`() {
+        val language = ChatLanguage.resolve("es", "en")
+        assertEquals("在线客服", language.title("在线客服"))
+        assertEquals("  Solved  ", language.solvedLabel(true, "  Solved  "))
+        assertEquals("No resuelto", language.solvedLabel(false, "  "))
+        assertEquals("非常满意", language.ratingCaption(5, "Excellent", "非常满意"))
+        assertEquals("Excellent", language.ratingCaption(5, "Excellent", " "))
+        assertEquals("1 estrella", language.ratingCaption(1, " "))
+        assertEquals("4 estrellas", language.ratingCaption(4, null))
+        assertEquals("2 de 5 estrellas", language.starDescription(2))
+        assertEquals("备注 (obligatorio)", language.remarkHint("备注", true))
+        assertEquals("备注", language.remarkHint("备注", false))
+        assertEquals("请输入评价内容（必填）", ChatLanguage.ZH_CN.remarkHint(" ", true))
+    }
+
+    @Test
+    fun `聊天文案_结束占位与错误本地化但不翻译消息或显示异常详情`() {
+        val language = ChatLanguage.resolve(null, "es-MX")
+        assertEquals("Conversación cerrada", MessageDisplayRules.displayText("close", "", language))
+        assertEquals("Conversation closed", MessageDisplayRules.displayText("close", "Conversation closed", language))
+        assertEquals("[custom]", MessageDisplayRules.displayText("custom", "", language))
+        val expired = HermesLiveChatException(HermesLiveChatError.SATISFACTION_EXPIRED, message = "expired")
+        assertEquals("Evaluación caducada", language.errorMessage(expired, language.submitFailed))
+        assertEquals("No se pudo enviar el mensaje", language.errorMessage(Exception("timeout"), language.sendFailed))
     }
 }

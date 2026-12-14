@@ -98,6 +98,8 @@ void initLiveChat() {
 
 ### 2. 打开默认聊天页
 
+`HermesLiveChatLauncher` 和 `HermesLiveChatPage` 的 `locale` 控制内置聊天和评价界面，未指定时使用 `VisitorIdentity.locale`。支持 `zh-CN`、`en`、`es`，默认英文。自定义标题及接待方案文案保持原样。
+
 入口按钮：
 
 ```dart

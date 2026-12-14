@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart' show MaterialApp, Size, SizedBox, TextField;
+import 'package:flutter/material.dart'
+    show BottomSheet, Brightness, Locale, Localizations, MaterialApp, Size, SizedBox, TextField, Theme, ThemeData;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_livechat/hermes_livechat.dart';
 import 'package:hermes_livechat/src/internal/api_client.dart';
@@ -79,6 +80,10 @@ class _FakeApi extends ApiClient {
   int tokenExp = 1778755200;
   int closedFailures = 0;
   HermesLiveChatException? initError;
+  VisitorIdentity? initIdentity;
+  String? welcomeLocale;
+  Completer<ConversationSatisfaction>? submission;
+  Exception? skipError;
   String responseConversationId = 'conv_1';
   String responseRealtimeUrl = 'wss://chat.example.com/connection/websocket';
   List<Conversation> conversations = const [];
@@ -88,6 +93,12 @@ class _FakeApi extends ApiClient {
   final readIds = <String>[];
 
   @override
+  Future<Map<String, Object?>> publicConfig({String? locale}) async {
+    welcomeLocale = locale;
+    return {'welcome': '欢迎光临'};
+  }
+
+  @override
   Future<void> markRead({required String visitorToken, required String messageId}) async {
     readIds.add(messageId);
   }
@@ -95,6 +106,8 @@ class _FakeApi extends ApiClient {
   @override
   Future<ConversationSatisfaction> skipSatisfaction({required String visitorToken, required String conversationId}) async {
     satisfactionActions.add('skip:$conversationId');
+    final error = skipError;
+    if (error != null) throw error;
     return _rating(conversationId, 'skipped');
   }
 
@@ -102,6 +115,8 @@ class _FakeApi extends ApiClient {
   Future<ConversationSatisfaction> submitSatisfaction({required String visitorToken, required String conversationId,
     bool? solved, int? rating, String? remark,}) async {
     satisfactionActions.add('submit:$conversationId');
+    final pending = submission;
+    if (pending != null) return pending.future;
     return _rating(conversationId, 'evaluated');
   }
 
@@ -111,6 +126,7 @@ class _FakeApi extends ApiClient {
     String? oldVisitorToken,
   }) async {
     initCalls += 1;
+    initIdentity = identity;
     lastOldVisitorToken = oldVisitorToken;
     final error = initError;
     if (error != null) throw error;
@@ -194,6 +210,8 @@ class _PageClient extends Fake implements HermesLiveChat {
   String? get currentConversationId => session.currentConversationId;
   @override
   Stream<HermesLiveChatEvent> get events => session.events;
+  @override
+  Future<String> prefetchWelcome({String? locale}) => session.prefetchWelcome(locale: locale);
   @override
   Future<VisitorSession> startSession(VisitorIdentity identity) => session.startSession(identity);
   @override
@@ -610,9 +628,19 @@ void main() {
     late _FakeTransport transport;
     late _MemoryStore store;
 
-    Future<void> open(WidgetTester tester, List<Conversation> conversations) async {
+    Future<void> open(
+      WidgetTester tester,
+      List<Conversation> conversations, {
+      String? locale,
+      VisitorIdentity identity = const VisitorIdentity(customerId: 'visitor'),
+      String? title,
+      String? welcome = '',
+      HermesLiveChatException? initError,
+      void Function(HermesLiveChatException)? onError,
+    }) async {
       final config = _baseConfig();
       api = _FakeApi(config)
+        ..initError = initError
         ..tokenExp = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600
         ..responseConversationId = 'B'
         ..conversations = conversations
@@ -626,10 +654,19 @@ void main() {
       transport = _FakeTransport();
       store = _MemoryStore();
       session = Session(config: config, api: api, transport: transport, store: store);
-      await tester.pumpWidget(MaterialApp(home: HermesLiveChatPage(
-        client: _PageClient(session), identity: const VisitorIdentity(customerId: 'visitor'),
-        welcome: '', startSessionOnOpen: true,
-      ),),);
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData.dark(),
+        locale: const Locale('en'),
+        home: HermesLiveChatPage(
+          client: _PageClient(session),
+          identity: identity,
+          locale: locale,
+          title: title,
+          welcome: welcome,
+          startSessionOnOpen: true,
+          onError: onError,
+        ),
+      ),);
       await tester.pumpAndSettle();
     }
 
@@ -643,10 +680,199 @@ void main() {
       type: 'livechat.conversation.updated', conversation: conversation,
     ),);
 
+    testWidgets('launcher selects the first supported language and preserves custom copy', (tester) async {
+      for (final (locale, visitor, label) in [
+        (null, null, 'Contact support'),
+        ('fr', 'pt', 'Contact support'),
+        ('en_GB', 'zh', 'Contact support'),
+        ('zh', 'es', '联系客服'),
+        ('zh_CN', null, '联系客服'),
+        (null, 'zh-Hans', '联系客服'),
+        ('zh-Hant', 'es-419', 'Contactar con soporte'),
+        (' ES_mx ', 'zh', 'Contactar con soporte'),
+      ]) {
+        await tester.pumpWidget(MaterialApp(home: HermesLiveChatLauncher(
+          locale: locale,
+          identity: VisitorIdentity(locale: visitor),
+        ),),);
+        expect(find.text(label), findsOneWidget);
+      }
+      await tester.pumpWidget(const MaterialApp(home: HermesLiveChatLauncher(
+        locale: 'es', identity: VisitorIdentity(), label: '联系客服', title: '在线客服',
+      ),),);
+      expect(find.text('联系客服'), findsOneWidget);
+      expect(tester.widget<HermesLiveChatLauncher>(find.byType(HermesLiveChatLauncher)).title, '在线客服');
+    });
+
+    testWidgets('unsupported page locale uses identity for welcome, session and chat without changing host', (tester) async {
+      const identity = VisitorIdentity(
+        customerId: 'visitor', locale: ' Es_419 ', identityToken: 'signed',
+        externalUserId: 'external', businessId: 'business', ticketId: 'ticket',
+        number: '123', name: 'Ana', email: 'ana@example.com', avatar: 'avatar',
+        attrs: {'tier': 'member'},
+      );
+      await open(tester, [], locale: 'fr-FR', identity: identity, welcome: null);
+      try {
+        expect(api.welcomeLocale, 'es');
+        final sent = api.initIdentity!;
+        expect(sent.locale, 'es');
+        expect(identity.locale, ' Es_419 ');
+        expect(sent.identityToken, identity.identityToken);
+        expect(sent.customerId, identity.customerId);
+        expect(sent.externalUserId, identity.externalUserId);
+        expect(sent.businessId, identity.businessId);
+        expect(sent.ticketId, identity.ticketId);
+        expect(sent.number, identity.number);
+        expect(sent.email, identity.email);
+        expect(sent.name, identity.name);
+        expect(sent.avatar, identity.avatar);
+        expect(sent.attrs, identity.attrs);
+        expect(find.text('欢迎光临', findRichText: true), findsOneWidget);
+        expect(find.text('Chat en vivo'), findsOneWidget);
+        expect(find.text('Conectado'), findsOneWidget);
+        expect(find.byTooltip('Enviar imagen'), findsOneWidget);
+        expect(find.byTooltip('Enviar'), findsOneWidget);
+        final composer = tester.element(find.byType(TextField));
+        final host = tester.element(find.byType(HermesLiveChatPage));
+        expect(Localizations.localeOf(composer), Localizations.localeOf(host));
+        expect(Theme.of(host).brightness, Brightness.dark);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration?.hintText, 'Escribe un mensaje');
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('English fallback ignores configured language and localizes sheet defaults', (tester) async {
+      await open(tester, [_thread('B')], locale: 'fr', identity: const VisitorIdentity(locale: 'de'));
+      try {
+        expect(api.initIdentity?.locale, 'en');
+        expect(find.text('Live chat'), findsOneWidget);
+        publish(const Conversation(
+          uuid: 'B', status: 'closed', channelType: 'app', channelId: 'app_xxx',
+          satisfaction: ConversationSatisfaction(
+            status: 'pending',
+            formConfig: SatisfactionFormConfig(
+              modalTitle: '请评价',
+              ratingItem: {'enabled': true, 'labels': {'1': '  '}},
+              remarkItem: {'enabled': true, 'required': true, 'placeholder': '留言'},
+              submitButtonText: ' ',
+            ),
+          ),
+        ),);
+        await tester.pumpAndSettle();
+        expect(find.text('请评价'), findsOneWidget);
+        expect(find.text('Rate this service'), findsOneWidget);
+        expect(find.text('Tap a star to rate'), findsOneWidget);
+        expect(find.byTooltip('Not now'), findsOneWidget);
+        await tester.tap(find.byTooltip('1 star'));
+        await tester.pumpAndSettle();
+        expect(find.text('1 star'), findsOneWidget);
+        final field = find.byWidgetPredicate((w) => w is TextField && w.maxLength == 500);
+        expect(tester.widget<TextField>(field).decoration?.hintText, '留言 (required)');
+        await tester.tap(find.text('Submit'));
+        await tester.pumpAndSettle();
+        expect(find.text('Please enter a comment'), findsOneWidget);
+        expect(api.satisfactionActions, isEmpty);
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('Spanish sheet localizes validation, errors, submitting and result cards', (tester) async {
+      await open(tester, [_thread('B')], locale: 'es-MX', identity: const VisitorIdentity(locale: 'zh'));
+      try {
+        expect(api.initIdentity?.locale, 'es');
+        expect(find.text('B before'), findsOneWidget);
+        publish(const Conversation(
+          uuid: 'B', status: 'closed', channelType: 'app', channelId: 'app_xxx',
+          satisfaction: ConversationSatisfaction(
+            status: 'pending',
+            formConfig: SatisfactionFormConfig(
+              modalTitle: ' ',
+              solvedItem: {'enabled': true, 'required': true, 'prompt': '', 'solved_label': '  '},
+              ratingItem: {'enabled': true, 'required': true, 'labels': {'2': '第二档'}},
+              remarkItem: {'enabled': true, 'placeholder': '', 'require_on_low_rating': true, 'required_rating_levels': [1]},
+            ),
+          ),
+        ),);
+        await tester.pumpAndSettle();
+        expect(find.descendant(of: find.byType(BottomSheet), matching: find.text('Califique este servicio')), findsOneWidget);
+        expect(find.text('* ¿Se resolvió su problema?', findRichText: true), findsOneWidget);
+        expect(find.text('Resuelto'), findsOneWidget);
+        expect(find.text('Toca una estrella para calificar'), findsOneWidget);
+        expect(find.byTooltip('Ahora no'), findsOneWidget);
+        const failure = HermesLiveChatException(HermesLiveChatError.unknown, message: 'raw exception');
+        api.skipError = failure;
+        await tester.tap(find.byTooltip('Ahora no'));
+        await tester.pumpAndSettle();
+        expect(find.text('No se pudo omitir la evaluación'), findsOneWidget);
+        await tester.tap(find.text('Enviar'));
+        await tester.pumpAndSettle();
+        expect(find.text('Indique si se resolvió su problema'), findsOneWidget);
+        await tester.tap(find.text('No resuelto'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Enviar'));
+        await tester.pumpAndSettle();
+        expect(find.text('Seleccione una calificación'), findsOneWidget);
+        await tester.tap(find.byTooltip('1 estrella'));
+        await tester.pumpAndSettle();
+        expect(find.text('1 estrella'), findsOneWidget);
+        final field = find.byWidgetPredicate((w) => w is TextField && w.maxLength == 500);
+        expect(tester.widget<TextField>(field).decoration?.hintText, 'Comparte tus comentarios (obligatorio)');
+        await tester.tap(find.text('Enviar'));
+        await tester.pumpAndSettle();
+        expect(find.text('Explique esta calificación'), findsOneWidget);
+        expect(api.satisfactionActions, ['skip:B']);
+        await tester.tap(find.byTooltip('2 estrellas'));
+        await tester.pumpAndSettle();
+        expect(find.text('第二档'), findsOneWidget);
+        expect(tester.widget<TextField>(field).decoration?.hintText, 'Comparte tus comentarios');
+        api.submission = Completer<ConversationSatisfaction>();
+        await tester.tap(find.text('Enviar'));
+        await tester.pumpAndSettle();
+        expect(find.text('Enviando…'), findsOneWidget);
+        api.submission!.completeError(failure);
+        await tester.pumpAndSettle();
+        expect(find.text('No se pudo enviar la evaluación, inténtelo de nuevo'), findsOneWidget);
+        expect(find.text('raw exception'), findsNothing);
+        api.submission = Completer<ConversationSatisfaction>();
+        await tester.tap(find.text('Enviar'));
+        await tester.pumpAndSettle();
+        api.submission!.complete(const ConversationSatisfaction(
+          status: 'evaluated', solved: false, rating: 2, ratingLabel: '第二档',
+          formConfig: SatisfactionFormConfig(thankYouText: '  '),
+        ),);
+        await tester.pumpAndSettle();
+        expect(find.text('¡Gracias por tu comentario!'), findsOneWidget);
+        expect(find.text('No resuelto · ★★ · 第二档'), findsOneWidget);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration?.hintText, 'Conversación cerrada');
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('localized identity failure preserves the original error for the host', (tester) async {
+      const failure = HermesLiveChatException(HermesLiveChatError.appInitTokenInvalid, message: 'raw exception');
+      final errors = <HermesLiveChatException>[];
+      await open(tester, [], locale: 'es', initError: failure, onError: errors.add);
+      try {
+        expect(errors, [failure]);
+        expect(find.text('No se pudo verificar tu identidad'), findsOneWidget);
+        expect(find.text('raw exception'), findsNothing);
+        expect(find.byTooltip('Cerrar'), findsOneWidget);
+        expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+      } finally {
+        await close(tester);
+      }
+    });
+
     testWidgets('skip and submit update only A, including read receipts and realtime echoes', (tester) async {
       await open(tester, [_thread('B'), _thread('A', ratingStatus: 'pending')]);
       try {
-        final historyToggle = find.text('查看更早消息');
+        expect(find.text('Live chat'), findsOneWidget);
+        expect(find.byTooltip('Send image'), findsOneWidget);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration?.hintText, 'Type a message');
+        final historyToggle = find.text('View earlier messages');
         if (historyToggle.evaluate().isNotEmpty) {
           await tester.tap(historyToggle);
           await tester.pumpAndSettle();
@@ -658,6 +884,7 @@ void main() {
           await tester.tap(find.text('Rate this service'));
           await tester.pumpAndSettle();
           expect(find.text('Review A'), findsOneWidget);
+          expect(find.text('5 stars'), findsOneWidget);
           await tester.tap(status == 'skipped' ? find.byTooltip('Not now') : find.text('Submit'));
           await tester.pumpAndSettle();
           publish(_thread('A', ratingStatus: status));
@@ -666,12 +893,12 @@ void main() {
           final card = find.text(status == 'skipped' ? 'Rate this service' : 'Thanks for rating A');
           expect(tester.getCenter(card).dy, lessThan(tester.getCenter(find.text('B before')).dy));
           expect(find.text('Review A'), findsNothing);
-          expect(find.text('已连接'), findsOneWidget);
+          expect(find.text('Connected'), findsOneWidget);
           expect(tester.widget<TextField>(find.byType(TextField)).enabled, isTrue);
           expect(session.currentConversationId, 'B');
           expect(store._stored?.lastConversationId, 'B');
           await tester.enterText(find.byType(TextField), 'B after $status');
-          await tester.tap(find.byTooltip('发送'));
+          await tester.tap(find.byTooltip('Send'));
           await tester.pumpAndSettle();
           expect(api.sentConversationIds.last, 'B');
           expect(find.text('B after $status'), findsOneWidget);
@@ -687,6 +914,7 @@ void main() {
         await tester.tap(find.byTooltip('Not now'));
         await tester.pumpAndSettle();
         expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration?.hintText, 'Conversation closed');
         expect(store._stored?.lastConversationId, isNull);
       } finally {
         await close(tester);
@@ -696,8 +924,15 @@ void main() {
     testWidgets('long options and a rating-dependent remark remain usable on narrow screens', (tester) async {
       await tester.binding.setSurfaceSize(const Size(320, 568));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      await open(tester, [_thread('B')]);
+      await open(tester, [_thread('B')], locale: ' ZH_hAns_CN ',
+          identity: const VisitorIdentity(locale: 'es'), title: 'Live chat', welcome: null,);
       try {
+        expect(api.initIdentity?.locale, 'zh-CN');
+        expect(api.welcomeLocale, 'zh-CN');
+        expect(find.text('Live chat'), findsOneWidget);
+        expect(find.text('已连接'), findsOneWidget);
+        expect(find.byTooltip('发送'), findsOneWidget);
+        expect(find.byTooltip('发送图片'), findsOneWidget);
         publish(const Conversation(
           uuid: 'B', status: 'closed', channelType: 'app', channelId: 'app_xxx',
           satisfaction: ConversationSatisfaction(
@@ -706,7 +941,8 @@ void main() {
               modalTitle: '请对本次服务进行评价',
               solvedItem: {
                 'enabled': true, 'required': true, 'prompt': '您的问题是否已解决？',
-                'solved_label': '问题已经完全解决了', 'unsolved_label': '问题仍然没有解决',
+                'solved_label': '问题已经完全解决了',
+                'unsolved_label': 'My original issue has not yet been resolved and I still need help',
               },
               ratingItem: {'enabled': true, 'default_select': 'five_stars', 'labels': {'5': '非常满意'}},
               remarkItem: {
@@ -718,14 +954,25 @@ void main() {
           ),
         ),);
         await tester.pumpAndSettle();
+        expect(find.text('请对本次服务进行评价'), findsOneWidget);
+        expect(find.text('* 您的问题是否已解决？', findRichText: true), findsOneWidget);
+        expect(find.text('My original issue has not yet been resolved and I still need help'), findsOneWidget);
+        expect(find.byTooltip('暂不评价'), findsOneWidget);
+        await tester.tap(find.byTooltip('5 星'));
+        await tester.pumpAndSettle();
+        expect(find.text('点击星星评分'), findsOneWidget);
+        await tester.tap(find.byTooltip('5 星'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('问题已经完全解决了'));
         await tester.pumpAndSettle();
         final remark = find.byWidgetPredicate((widget) => widget is TextField && widget.maxLength == 500);
         expect(tester.getCenter(find.text('非常满意')).dy, lessThan(tester.getTopLeft(remark).dy));
-        expect(tester.widget<TextField>(remark).decoration?.hintText, contains('required'));
+        expect(tester.widget<TextField>(remark).decoration?.hintText, '请输入建议（必填）');
+        await tester.ensureVisible(find.text('提交'));
         await tester.tap(find.text('提交'));
         await tester.pumpAndSettle();
         expect(api.satisfactionActions, isEmpty);
+        expect(find.text('该星级评价请填写原因'), findsOneWidget);
         await tester.enterText(remark, '非常感谢');
         await tester.pumpAndSettle();
         expect(find.text('4/500'), findsOneWidget);
@@ -733,6 +980,85 @@ void main() {
         await tester.tap(find.text('提交'));
         await tester.pumpAndSettle();
         expect(api.satisfactionActions, ['submit:B']);
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('restored Chinese invitation shows localized defaults and required labels', (tester) async {
+      await open(tester, const [
+        Conversation(
+          uuid: 'A', status: 'closed', channelType: 'app', channelId: 'app_xxx',
+          satisfaction: ConversationSatisfaction(
+            status: 'pending',
+            formConfig: SatisfactionFormConfig(
+              solvedItem: {'enabled': true, 'required': true},
+              ratingItem: {'enabled': true, 'required': true},
+              remarkItem: {'enabled': true},
+            ),
+          ),
+        ),
+      ], locale: 'zh',);
+      try {
+        expect(find.descendant(of: find.byType(BottomSheet), matching: find.text('评价本次服务')), findsOneWidget);
+        expect(find.text('* 本次问题是否已解决？', findRichText: true), findsOneWidget);
+        expect(find.text('已解决'), findsOneWidget);
+        expect(find.text('未解决'), findsOneWidget);
+        expect(find.text('点击星星评分'), findsOneWidget);
+        expect(find.text('请输入评价内容'), findsOneWidget);
+        await tester.tap(find.text('提交评价'));
+        await tester.pumpAndSettle();
+        expect(find.text('请选择问题是否已解决'), findsOneWidget);
+        await tester.tap(find.text('已解决'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('提交评价'));
+        await tester.pumpAndSettle();
+        expect(find.text('请选择星级'), findsOneWidget);
+        await tester.tap(find.byTooltip('4 星'));
+        await tester.pumpAndSettle();
+        expect(find.text('4 星'), findsOneWidget);
+        api.skipError = TimeoutException('request timeout');
+        await tester.tap(find.byTooltip('暂不评价'));
+        await tester.pumpAndSettle();
+        expect(find.text('跳过评价失败，请重试'), findsOneWidget);
+        api.submission = Completer<ConversationSatisfaction>();
+        await tester.tap(find.text('提交评价'));
+        await tester.pumpAndSettle();
+        expect(find.text('提交中…'), findsOneWidget);
+        api.submission!.complete(const ConversationSatisfaction(status: 'evaluated', solved: true, rating: 4));
+        await tester.pumpAndSettle();
+        expect(find.text('感谢您的评价！'), findsOneWidget);
+        expect(find.text('已解决 · ★★★★'), findsOneWidget);
+      } finally {
+        await close(tester);
+      }
+    });
+
+    testWidgets('Chinese history keeps configured result labels and localizes expired cards', (tester) async {
+      await open(tester, [_thread('B'), _thread('A', ratingStatus: 'expired')],
+          identity: const VisitorIdentity(locale: 'zh_CN'),);
+      try {
+        expect(find.text('在线客服'), findsOneWidget);
+        final history = find.text('查看更早消息');
+        if (history.evaluate().isNotEmpty) {
+          await tester.tap(history);
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('评价已过期'), findsOneWidget);
+        publish(const Conversation(
+          uuid: 'B', status: 'closed', channelType: 'app', channelId: 'app_xxx',
+          satisfaction: ConversationSatisfaction(
+            status: 'evaluated', solved: true, rating: 5, remark: 'Muy bien',
+            formConfig: SatisfactionFormConfig(
+              thankYouText: 'Thanks!', solvedItem: {'solved_label': 'All fixed'},
+              ratingItem: {'labels': {'5': 'Excellent'}},
+            ),
+          ),
+        ),);
+        await tester.pumpAndSettle();
+        expect(find.text('Thanks!'), findsOneWidget);
+        expect(find.text('All fixed · ★★★★★ · Excellent · “Muy bien”'), findsOneWidget);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration?.hintText, '会话已结束');
       } finally {
         await close(tester);
       }

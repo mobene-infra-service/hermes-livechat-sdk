@@ -52,11 +52,14 @@ import com.mobene.hermes.livechat.HermesLiveChatEvent
 import com.mobene.hermes.livechat.LiveChatConnectionState
 import com.mobene.hermes.livechat.Message
 import com.mobene.hermes.livechat.R
+import com.mobene.hermes.livechat.SatisfactionFormConfig
 import com.mobene.hermes.livechat.SatisfactionSubmission
 import com.mobene.hermes.livechat.VisitorIdentity
+import com.mobene.hermes.livechat.internal.ChatLanguage
 import com.mobene.hermes.livechat.internal.MessageContentType
 import com.mobene.hermes.livechat.internal.MessageDisplayRules
 import com.mobene.hermes.livechat.internal.MessageSenderType
+import com.mobene.hermes.livechat.internal.optStringOrNull
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.MarkwonTheme
@@ -81,6 +84,7 @@ import kotlin.math.sin
 class HermesLiveChatActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var identity: VisitorIdentity
+    private lateinit var strings: ChatLanguage
     private lateinit var messages: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
@@ -121,8 +125,10 @@ class HermesLiveChatActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        identity = VisitorIdentity.fromJson(intent.getStringExtra(EXTRA_IDENTITY).orEmpty())
-        title = intent.getStringExtra(EXTRA_TITLE) ?: "在线客服"
+        val visitor = VisitorIdentity.fromJson(intent.getStringExtra(EXTRA_IDENTITY).orEmpty())
+        strings = ChatLanguage.resolve(intent.getStringExtra(EXTRA_LOCALE), visitor.locale)
+        identity = if (visitor.locale == strings.tag) visitor else visitor.copy(locale = strings.tag)
+        title = strings.title(intent.getStringExtra(EXTRA_TITLE))
         configureWindow()
         buildUi()
         subscribeEvents()
@@ -248,14 +254,14 @@ class HermesLiveChatActivity : Activity() {
             },
         )
         sendButton = buildSendButton()
-        composer.addView(sendButton, LinearLayout.LayoutParams(dp(72), dp(42)))
+        composer.addView(sendButton, LinearLayout.LayoutParams(WRAP_CONTENT, dp(42)))
         updateSendButtonState()
         return composer
     }
 
     private fun buildLoadingOverlay(): LinearLayout {
         loadingLabel = TextView(this).apply {
-            text = "正在加载..."
+            text = strings.loading
             textSize = 13f
             setTextColor(TEXT_SECONDARY)
         }
@@ -277,7 +283,7 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun buildInputField(): EditText = EditText(this).apply {
-        hint = "输入消息"
+        hint = strings.typeMessage
         textSize = 15f
         setTextColor(TEXT_PRIMARY)
         setHintTextColor(TEXT_MUTED)
@@ -311,7 +317,7 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun buildAttachButton(): ImageButton = ImageButton(this).apply {
-        contentDescription = "发送图片"
+        contentDescription = strings.attachImage
         setImageResource(android.R.drawable.ic_menu_gallery)
         setColorFilter(TEXT_SECONDARY)
         background = rounded(
@@ -336,12 +342,14 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun buildSendButton(): Button = Button(this).apply {
-        text = "发送"
+        text = strings.send
+        setAllCaps(false)
+        setPadding(dp(12), 0, dp(12), 0)
         textSize = 14f
         setTextColor(Color.WHITE)
         isEnabled = false
         alpha = 0.5f
-        minWidth = dp(64)
+        minWidth = dp(72)
         minHeight = dp(42)
         minimumHeight = 0
         minimumWidth = 0
@@ -361,6 +369,7 @@ class HermesLiveChatActivity : Activity() {
 
             addView(TextView(this@HermesLiveChatActivity).apply {
                 text = "‹"
+                contentDescription = strings.back
                 textSize = 32f
                 gravity = Gravity.CENTER
                 setTextColor(TEXT_PRIMARY)
@@ -368,7 +377,7 @@ class HermesLiveChatActivity : Activity() {
             }, LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT))
 
             addView(TextView(this@HermesLiveChatActivity).apply {
-                text = title?.toString().orEmpty().ifBlank { "在线客服" }
+                text = this@HermesLiveChatActivity.title
                 textSize = 17f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(TEXT_PRIMARY)
@@ -377,7 +386,7 @@ class HermesLiveChatActivity : Activity() {
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
 
             status = TextView(this@HermesLiveChatActivity).apply {
-                text = "未连接"
+                text = strings.idle
                 textSize = 12f
                 setTextColor(TEXT_SECONDARY)
                 setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -446,6 +455,11 @@ class HermesLiveChatActivity : Activity() {
         return System.currentTimeMillis() / 1000 >= expiresAt
     }
 
+    private fun SatisfactionFormConfig?.solvedLabel(solved: Boolean): String {
+        val key = if (solved) "solved_label" else "unsolved_label"
+        return strings.solvedLabel(solved, this?.solvedItem?.optStringOrNull(key))
+    }
+
     private fun renderSatisfaction(conversation: Conversation, sat: ConversationSatisfaction, auto: Boolean) {
         satisfactionCards[conversation.uuid]?.let(messages::removeView)
         satisfactionCards.remove(conversation.uuid)
@@ -454,21 +468,26 @@ class HermesLiveChatActivity : Activity() {
         val config = sat.formConfig
         val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xfff1f5f9.toInt()) }
         val title = TextView(this).apply { textSize = 15f }
-        val action = Button(this)
+        val action = Button(this).apply { setAllCaps(false) }
         when {
-            expired -> { title.text = "Rating expired"; action.visibility = View.GONE }
+            expired -> { title.text = strings.ratingExpired; action.visibility = View.GONE }
             sat.status == "evaluated" -> {
-                title.text = config?.thankYouText?.takeIf { it.isNotBlank() } ?: "Thank you for your feedback!"
+                title.text = config?.thankYouText?.takeIf { it.isNotBlank() } ?: strings.thanks
                 action.visibility = View.GONE
                 val parts = mutableListOf<String>()
-                sat.solved?.let { parts.add(if (it) "Solved" else "Not solved") }
-                sat.rating?.let { parts.add("★".repeat(it.coerceIn(0, 5))) }
+                sat.solved?.let { parts.add(config.solvedLabel(it)) }
+                sat.rating?.let { rating ->
+                    val label = config?.ratingItem?.optJSONObject("labels")?.optStringOrNull(rating.toString())
+                    val caption = strings.ratingCaption(rating, label, sat.ratingLabel)
+                    parts.add("★".repeat(rating.coerceIn(0, 5)) + " " + caption)
+                }
                 sat.remark?.takeIf { it.isNotBlank() }?.let { parts.add("“$it”") }
                 if (parts.isNotEmpty()) card.addView(TextView(this).apply { text = parts.joinToString(" · "); textSize = 13f })
             }
             else -> {
                 // 流内卡片标题固定为“评价本次服务”，不复用弹窗标题。
-                title.text = "Rate this service"; action.text = "Rate now"
+                title.text = strings.ratingTitle
+                action.text = strings.rateNow
                 action.setOnClickListener { showSatisfactionDialog(conversation, sat) }
                 if (auto && sat.status == "pending" && satisfactionAutoShown.add(conversation.uuid)) {
                     card.post { showSatisfactionDialog(conversation, sat) }
@@ -534,7 +553,7 @@ class HermesLiveChatActivity : Activity() {
         val remarkEnabled = remarkItem?.optBoolean("enabled") == true
         val remarkRequired = remarkItem?.optBoolean("required") == true
         val requireOnLowRating = remarkItem?.optBoolean("require_on_low_rating") == true
-        val remarkPlaceholder = remarkItem?.optString("placeholder")?.takeIf { it.isNotBlank() } ?: "Share your feedback"
+        val remarkPlaceholder = remarkItem?.optStringOrNull("placeholder")
         fun row(top: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = dp(top)
         }
@@ -545,7 +564,7 @@ class HermesLiveChatActivity : Activity() {
             isFocusable = true
             gravity = Gravity.CENTER
             includeFontPadding = false
-            contentDescription = "Not now"
+            contentDescription = strings.skip
             textSize = 24f
             setTextColor(TEXT_SECONDARY)
             setPadding(0, 0, 0, 0)
@@ -555,7 +574,7 @@ class HermesLiveChatActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), 0, dp(4), 0)
             addView(TextView(context).apply {
-                text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: "Rate this service"
+                text = config?.modalTitle?.takeIf { it.isNotBlank() } ?: strings.ratingTitle
                 textSize = 14f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(TEXT_PRIMARY)
@@ -578,7 +597,7 @@ class HermesLiveChatActivity : Activity() {
 
         var solvedValue: Boolean? = null
         if (solvedEnabled) {
-            val prompt = solvedItem?.optString("prompt")?.takeIf { it.isNotBlank() } ?: "Was your issue resolved?"
+            val prompt = solvedItem?.optStringOrNull("prompt")?.takeIf { it.isNotBlank() } ?: strings.solvedPrompt
             box.addView(TextView(this).apply {
                 text = if (solvedRequired) SpannableString("* $prompt").apply {
                     setSpan(ForegroundColorSpan(ERROR_TEXT), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -587,8 +606,8 @@ class HermesLiveChatActivity : Activity() {
                 textSize = 14f
                 setTextColor(TEXT_PRIMARY)
             }, row())
-            val yes = satisfactionChoice(solvedItem?.optString("solved_label")?.takeIf { it.isNotBlank() } ?: "Solved", true)
-            val no = satisfactionChoice(solvedItem?.optString("unsolved_label")?.takeIf { it.isNotBlank() } ?: "Not solved", false)
+            val yes = satisfactionChoice(config.solvedLabel(true), true)
+            val no = satisfactionChoice(config.solvedLabel(false), false)
             fun select(value: Boolean) {
                 solvedValue = if (solvedValue == value) null else value
                 yes.isSelected = solvedValue == true
@@ -628,7 +647,7 @@ class HermesLiveChatActivity : Activity() {
                     (ratingEnabled && requireOnLowRating && selected != null && lowRatingLevels.contains(selected)))
         }
         fun refreshRemarkHint() {
-            remark?.hint = remarkPlaceholder + if (remarkRequiredNow()) " (required)" else ""
+            remark?.hint = strings.remarkHint(remarkPlaceholder, remarkRequiredNow())
         }
         if (ratingEnabled) {
             val ratingLabels = ratingItem?.optJSONObject("labels")
@@ -640,7 +659,7 @@ class HermesLiveChatActivity : Activity() {
             val stars = LinearLayout(this).apply { gravity = Gravity.CENTER }
             val buttons = (1..5).map { value ->
                 ImageButton(this, null, 0).apply {
-                    contentDescription = "$value out of 5 stars"
+                    contentDescription = strings.starDescription(value)
                     isFocusable = true
                     background = RippleDrawable(iconRipple, null, rounded(Color.WHITE, radius = dp(20).toFloat()))
                     setImageResource(android.R.drawable.btn_star_big_on)
@@ -654,9 +673,8 @@ class HermesLiveChatActivity : Activity() {
                     button.isSelected = ratingValue == index + 1
                     button.setColorFilter(if (index < (ratingValue ?: 0)) 0xfffbbf24.toInt() else 0xffcbd5e1.toInt())
                 }
-                caption.text = ratingValue?.let {
-                    ratingLabels?.optString("$it")?.takeIf { label -> label.isNotBlank() } ?: "$it stars"
-                } ?: "Tap a star to rate"
+                val label = ratingValue?.let { ratingLabels?.optStringOrNull(it.toString()) }
+                caption.text = strings.ratingCaption(ratingValue, label)
             }
             buttons.forEachIndexed { index, button ->
                 val value = index + 1
@@ -693,7 +711,7 @@ class HermesLiveChatActivity : Activity() {
             box.addView(counter, row(4))
         }
 
-        val submitLabel = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: "Submit"
+        val submitLabel = config?.submitButtonText?.takeIf { it.isNotBlank() } ?: strings.submit
         val submit = satisfactionButton(submitLabel, rounded(PRIMARY, radius = dp(32).toFloat()), inset = 4).apply {
             setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -719,18 +737,19 @@ class HermesLiveChatActivity : Activity() {
         submit.setOnClickListener {
             val text = remark?.text?.toString()?.trim().orEmpty()
             if (solvedEnabled && solvedRequired && solvedValue == null) {
-                showError("Please select whether your issue was resolved"); return@setOnClickListener
+                showError(strings.solvedRequired); return@setOnClickListener
             }
             if (ratingEnabled && ratingRequired && ratingValue == null) {
-                showError("Please select a rating"); return@setOnClickListener
+                showError(strings.ratingRequired); return@setOnClickListener
             }
             if (remarkEnabled && remarkRequired && text.isEmpty()) {
-                showError("Please enter your feedback"); return@setOnClickListener
+                showError(strings.remarkRequired); return@setOnClickListener
             }
             if (remarkRequiredNow() && text.isEmpty()) {
-                showError("Please tell us why you chose this rating"); return@setOnClickListener
+                showError(strings.ratingRemarkRequired); return@setOnClickListener
             }
             submit.isEnabled = false
+            submit.text = strings.submitting
             submit.alpha = 0.6f
             error.visibility = View.GONE
             scope.launch {
@@ -745,7 +764,8 @@ class HermesLiveChatActivity : Activity() {
                 }.onFailure { failure ->
                     submit.isEnabled = true
                     submit.alpha = 1f
-                    showError(failure.message ?: "Submission failed")
+                    submit.text = submitLabel
+                    showError(strings.errorMessage(failure, strings.submitFailed))
                 }
             }
         }
@@ -754,7 +774,10 @@ class HermesLiveChatActivity : Activity() {
             scope.launch {
                 runCatching { HermesLiveChat.skipSatisfaction(conversation.uuid) }
                     .onSuccess { result -> dialog.dismiss(); renderSatisfaction(conversation, result, false) }
-                    .onFailure { failure -> skip.isEnabled = true; showError(failure.message ?: "Could not skip evaluation") }
+                    .onFailure { failure ->
+                        skip.isEnabled = true
+                        showError(strings.errorMessage(failure, strings.skipFailed))
+                    }
             }
         }
         dialog.setContentView(FrameLayout(this).apply {
@@ -774,7 +797,7 @@ class HermesLiveChatActivity : Activity() {
 
     private fun loadWelcome() {
         scope.launch {
-            setLoading("正在加载欢迎语...")
+            setLoading(strings.loadingWelcome)
             try {
                 loadWelcomeOnce()
             } finally {
@@ -785,19 +808,19 @@ class HermesLiveChatActivity : Activity() {
 
     private suspend fun loadWelcomeOnce() {
         runCatching {
-            HermesLiveChat.prefetchWelcome(intent.getStringExtra(EXTRA_LOCALE))
+            HermesLiveChat.prefetchWelcome(strings.tag)
         }.onSuccess {
             clearErrorBanner()
             if (it.isNotBlank()) showWelcomePlaceholder(it)
         }.onFailure {
-            showErrorBanner(it.message ?: "加载欢迎语失败")
+            showErrorBanner(strings.errorMessage(it, strings.welcomeFailed))
         }
     }
 
     private fun bootstrapSessionAndWelcome() {
         if (started) return
         scope.launch {
-            setLoading("正在加载会话...")
+            setLoading(strings.loadingChat)
             try {
                 runCatching {
                     startSessionAndLoadHistory()
@@ -844,7 +867,7 @@ class HermesLiveChatActivity : Activity() {
                 performMessageUpdatesWithoutAnimation {
                     removePendingBubble()
                     input.setText(text)
-                    handleSessionError(it, fallback = "发送失败")
+                    handleSessionError(it, fallback = strings.sendFailed)
                 }
             }.also {
                 setSending(false)
@@ -856,8 +879,12 @@ class HermesLiveChatActivity : Activity() {
         if (sending || uploadingImage || sessionBlocked) return
         setUploadingImage(true)
         scope.launch {
+            val attachment = runCatching { readImageAttachment(uri) }.getOrElse {
+                handleSessionError(it, fallback = strings.readImageFailed)
+                setUploadingImage(false)
+                return@launch
+            }
             runCatching {
-                val attachment = readImageAttachment(uri)
                 if (!started) {
                     startSessionAndLoadHistory()
                 }
@@ -870,7 +897,7 @@ class HermesLiveChatActivity : Activity() {
                 clearErrorBanner()
                 it.forEach(::addMessage)
             }.onFailure {
-                handleSessionError(it, fallback = "图片发送失败")
+                handleSessionError(it, fallback = strings.sendImageFailed)
             }.also {
                 setUploadingImage(false)
             }
@@ -914,16 +941,12 @@ class HermesLiveChatActivity : Activity() {
             attachButton.alpha = if (busy) 0.5f else 1f
         }
         sendButton.isEnabled = !busy && hasText
-        sendButton.text = if (sessionBlocked) {
-            "不可用"
-        } else if (loading) {
-            "加载中"
-        } else if (uploadingImage) {
-            "上传中"
-        } else if (sending) {
-            "发送中"
-        } else {
-            "发送"
+        sendButton.text = when {
+            sessionBlocked -> strings.unavailable
+            loading -> strings.loading
+            uploadingImage -> strings.uploading
+            sending -> strings.sending
+            else -> strings.send
         }
         sendButton.alpha = if (busy) {
             0.68f
@@ -934,16 +957,16 @@ class HermesLiveChatActivity : Activity() {
         }
     }
 
-    private fun handleSessionError(error: Throwable, fallback: String = "初始化会话失败") {
+    private fun handleSessionError(error: Throwable, fallback: String = strings.sessionFailed) {
         val livechatError = error as? HermesLiveChatException
         if (livechatError?.error == HermesLiveChatError.APP_INIT_TOKEN_INVALID ||
             livechatError?.error == HermesLiveChatError.APP_INIT_TOKEN_EXPIRED
         ) {
-            blockSession(livechatError.message ?: "App 身份 token 无效，请刷新身份后重试")
+            blockSession(strings.identityFailed)
             return
         }
         if (sessionBlocked) return
-        showErrorBanner(error.message ?: fallback)
+        showErrorBanner(strings.errorMessage(error, fallback))
     }
 
     private fun blockSession(message: String) {
@@ -1021,7 +1044,7 @@ class HermesLiveChatActivity : Activity() {
             messages.removeView(toggle)
             messages.addView(toggle, 0)
         }
-        toggle.text = if (historyLoading) "正在加载更早消息..." else "查看更早消息"
+        toggle.text = if (historyLoading) strings.loadingHistory else strings.viewHistory
         toggle.isEnabled = !historyLoading
     }
 
@@ -1049,7 +1072,7 @@ class HermesLiveChatActivity : Activity() {
                 historyConversationIds = historyConversationIds.drop(1)
                 prependHistory(loaded)
             }.onFailure {
-                handleSessionError(it, fallback = "加载更早消息失败")
+                handleSessionError(it, fallback = strings.historyFailed)
             }.also {
                 historyLoading = false
                 refreshHistoryToggle()
@@ -1116,8 +1139,7 @@ class HermesLiveChatActivity : Activity() {
 
     private fun showErrorBanner(text: String) {
         if (!::errorBanner.isInitialized) return
-        val message = text.trim().ifEmpty { "操作失败，请稍后重试" }
-        errorBanner.text = message
+        errorBanner.text = text
         errorBanner.visibility = View.VISIBLE
     }
 
@@ -1273,7 +1295,7 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun messageDisplayText(message: Message): String =
-        MessageDisplayRules.displayText(message.contentType, message.content.optString("text"))
+        MessageDisplayRules.displayText(message.contentType, message.content.optStringOrNull("text").orEmpty(), strings)
 
     /** 是否为本地访客自己发出的消息（决定左右对齐与是否纯文本展示）。 */
     private fun Message.isMine(): Boolean = MessageSenderType.fromRaw(senderType).isMine
@@ -1355,7 +1377,7 @@ class HermesLiveChatActivity : Activity() {
             }
             val text = messageDisplayText(message)
             if (text.isNotEmpty() || imageUrl.isEmpty()) {
-                addView(bubbleLabel(text.ifEmpty { "[${message.contentType}]" }, mine))
+                addView(bubbleLabel(text.ifEmpty { "[${strings.image}]" }, mine))
             }
             if (message.createdAt > 0) addView(bubbleTimestamp(message.createdAt))
         }
@@ -1365,7 +1387,7 @@ class HermesLiveChatActivity : Activity() {
 
     private fun imageBubble(url: String, mine: Boolean): ImageView =
         ImageView(this).apply {
-            contentDescription = "图片消息"
+            contentDescription = strings.image
             background = rounded(
                 color = if (mine) PRIMARY else Color.WHITE,
                 strokeColor = if (mine) PRIMARY else BORDER,
@@ -1457,7 +1479,7 @@ class HermesLiveChatActivity : Activity() {
     private suspend fun readImageAttachment(uri: Uri): ImageAttachment = withContext(Dispatchers.IO) {
         val mimeType = contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
         if (mimeType !in allowedImageMimeTypes) {
-            throw IllegalArgumentException("不支持该图片类型")
+            throw HermesLiveChatException(HermesLiveChatError.ATTACHMENT_TYPE_INVALID)
         }
         val bytes = contentResolver.openInputStream(uri)?.use { input ->
             val output = ByteArrayOutputStream()
@@ -1468,16 +1490,13 @@ class HermesLiveChatActivity : Activity() {
                 if (read < 0) break
                 total += read
                 if (total > maxImageBytes) {
-                    throw IllegalArgumentException("图片不能超过 10MB")
+                    throw HermesLiveChatException(HermesLiveChatError.ATTACHMENT_TOO_LARGE)
                 }
                 output.write(buffer, 0, read)
             }
             output.toByteArray()
         }
-            ?: throw IllegalArgumentException("读取图片失败")
-        if (bytes.isEmpty()) {
-            throw IllegalArgumentException("读取图片失败")
-        }
+        require(bytes != null && bytes.isNotEmpty())
         ImageAttachment(
             bytes = bytes,
             mimeType = mimeType,
@@ -1492,10 +1511,10 @@ class HermesLiveChatActivity : Activity() {
     }
 
     private fun LiveChatConnectionState.label(): String = when (this) {
-        LiveChatConnectionState.IDLE -> "未连接"
-        LiveChatConnectionState.CONNECTING -> "连接中"
-        LiveChatConnectionState.CONNECTED -> "已连接"
-        LiveChatConnectionState.DISCONNECTED -> "已断开"
+        LiveChatConnectionState.IDLE -> strings.idle
+        LiveChatConnectionState.CONNECTING -> strings.connecting
+        LiveChatConnectionState.CONNECTED -> strings.connected
+        LiveChatConnectionState.DISCONNECTED -> strings.disconnected
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -1528,7 +1547,7 @@ class HermesLiveChatActivity : Activity() {
         private const val maxImageBytes = 10 * 1024 * 1024
         private const val historyPullThresholdDp = 48
         private val allowedImageMimeTypes = setOf("image/jpeg", "image/png", "image/gif")
-        private val timeFormatter = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        private val timeFormatter = SimpleDateFormat("MM-dd HH:mm", Locale.US)
 
         private const val EXTRA_IDENTITY = "identity"
         private const val EXTRA_TITLE = "title"
@@ -1539,7 +1558,7 @@ class HermesLiveChatActivity : Activity() {
         fun open(
             context: Context,
             identity: VisitorIdentity,
-            title: String = "在线客服",
+            title: String = "",
             locale: String? = null,
             startSessionOnOpen: Boolean = false,
         ) {

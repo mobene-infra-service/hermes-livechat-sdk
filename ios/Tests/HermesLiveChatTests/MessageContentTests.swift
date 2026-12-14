@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import HermesLiveChat
 
@@ -57,6 +58,34 @@ final class MessageContentTests: XCTestCase {
     }
 }
 
+final class ChatLanguageTests: XCTestCase {
+    func testFirstSupportedLocaleWins() {
+        for tag in ["zh", "zh_CN", " ZH-hANs ", "zh_Hans_SG"] {
+            XCTAssertEqual(ChatStrings.resolve(locale: tag, identityLocale: "es-MX").locale, "zh-CN")
+        }
+        XCTAssertEqual(ChatStrings.resolve(locale: " EN_gb ", identityLocale: "zh").locale, "en")
+        XCTAssertEqual(ChatStrings.resolve(locale: "Es-419", identityLocale: "en").locale, "es")
+        let unsupported: [String?] = [nil, "  ", "fr", "zh-TW", "zh-Hant-HK", "english"]
+        for tag in unsupported {
+            XCTAssertEqual(ChatStrings.resolve(locale: tag, identityLocale: " es_MX ").locale, "es")
+        }
+        XCTAssertEqual(ChatStrings.resolve(locale: nil, identityLocale: nil).locale, "en")
+        XCTAssertEqual(ChatStrings.resolve(locale: "de", identityLocale: "fr").locale, "en")
+    }
+
+    @MainActor
+    func testIndependentPageTitlesAndExplicitOverride() {
+        let visitor = VisitorIdentity(locale: "es-MX")
+        let spanish = HermesLiveChatViewController(identity: visitor)
+        let chinese = HermesLiveChatViewController(identity: visitor, locale: "zh")
+        let custom = HermesLiveChatViewController(identity: visitor, title: "在线客服", locale: "en")
+        XCTAssertEqual(spanish.title, "Chat en vivo")
+        XCTAssertEqual(chinese.title, "在线客服")
+        XCTAssertEqual(custom.title, "在线客服")
+        XCTAssertEqual(HermesLiveChatViewController(identity: VisitorIdentity()).title, "Live chat")
+    }
+}
+
 /// [ConnectionStatusPresenter] 连接态映射的纯函数单测。
 final class ConnectionStatusTests: XCTestCase {
     func testToneMapping() {
@@ -67,10 +96,12 @@ final class ConnectionStatusTests: XCTestCase {
     }
 
     func testLabelMapping() {
-        XCTAssertEqual(ConnectionStatusPresenter.label(for: .connected), "在线")
-        XCTAssertEqual(ConnectionStatusPresenter.label(for: .connecting), "连接中")
-        XCTAssertEqual(ConnectionStatusPresenter.label(for: .idle), "未连接")
-        XCTAssertEqual(ConnectionStatusPresenter.label(for: .disconnected), "连接已断开")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .connected, strings: .zhCN), "在线")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .connecting, strings: .zhCN), "连接中")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .idle, strings: .zhCN), "未连接")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .disconnected, strings: .zhCN), "连接已断开")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .connected, strings: .es), "En línea")
+        XCTAssertEqual(ConnectionStatusPresenter.label(for: .disconnected, strings: .en), "Disconnected")
     }
 }
 
@@ -99,11 +130,75 @@ final class SatisfactionModelTests: XCTestCase {
 
     func testPublicFallbackCopyIsEnglishButServerTextCanBeChinese() {
         let fallback = SatisfactionFormConfig()
+        XCTAssertEqual(SatisfactionSolvedItem().solvedLabel, "Solved")
+        XCTAssertEqual(SatisfactionSolvedItem().unsolvedLabel, "Not solved")
         XCTAssertEqual(fallback.modalTitle, "Rate this conversation")
         XCTAssertEqual(fallback.submitButtonText, "Submit")
         XCTAssertEqual(fallback.thankYouText, "Thank you for your feedback!")
         let localized = SatisfactionFormConfig(modalTitle: "请对本次服务进行评价", submitButtonText: "提交")
         XCTAssertEqual(localized.modalTitle, "请对本次服务进行评价")
         XCTAssertEqual(localized.submitButtonText, "提交")
+    }
+
+    func testDisplayedFallbacksForPartialWireFormInDifferentLanguages() {
+        let form = SatisfactionFormConfig.from([
+            "modal_title": NSNull(), "submit_button_text": " \n",
+            "solved_item": ["enabled": true, "solved_label": ""],
+            "rating_item": ["enabled": true, "labels": ["1": "  ", "2": NSNull(), "3": "Regular"]],
+            "remark_item": ["enabled": true, "placeholder": " "]
+        ])
+        let zh = SatisfactionDisplay(config: form, strings: .zhCN)
+        let es = SatisfactionDisplay(config: form, strings: .es)
+        let en = SatisfactionDisplay(config: nil, strings: .en)
+        XCTAssertEqual(zh.ratingLabel(nil), "点击星星评分")
+        XCTAssertEqual(es.ratingLabel(nil), "Toca una estrella para calificar")
+        XCTAssertEqual(en.ratingLabel(nil), "Tap a star to rate")
+        XCTAssertEqual(zh.modalTitle, "请评价本次服务")
+        XCTAssertEqual(zh.submitTitle, "提交评价")
+        XCTAssertEqual(zh.thanks, "感谢您的评价！")
+        XCTAssertEqual(zh.solvedPrompt, "本次问题是否已解决？")
+        XCTAssertEqual(zh.solvedLabel(true), "已解决")
+        XCTAssertEqual(es.solvedLabel(false), "No resuelto")
+        XCTAssertEqual(es.ratingLabel(1), "1 estrella")
+        XCTAssertEqual(es.ratingLabel(2), "2 estrellas")
+        XCTAssertEqual(zh.ratingLabel(3), "Regular")
+        XCTAssertEqual(en.ratingLabel(1), "1 star")
+        XCTAssertEqual(es.remarkPrompt(required: true), "Comparte tus comentarios (obligatorio)")
+        XCTAssertEqual(zh.remarkPrompt(required: false), "请输入评价内容")
+    }
+
+    func testConfiguredCopyIncludingEnglishDefaultsIsNotTranslated() {
+        let form = SatisfactionFormConfig.from([
+            "modal_title": "Rate this conversation", "submit_button_text": "Submit",
+            "thank_you_text": "Thank you for your feedback!",
+            "solved_item": ["enabled": true, "prompt": "  ¿Listo?  ", "solved_label": "Solved", "unsolved_label": "No"],
+            "rating_item": ["enabled": true, "labels": ["5": "Perfecto"]],
+            "remark_item": ["enabled": true, "placeholder": "Detalles"]
+        ])
+        let display = SatisfactionDisplay(config: form, strings: .zhCN)
+        XCTAssertEqual(display.modalTitle, "Rate this conversation")
+        XCTAssertEqual(display.submitTitle, "Submit")
+        XCTAssertEqual(display.thanks, "Thank you for your feedback!")
+        XCTAssertEqual(display.solvedPrompt, "  ¿Listo?  ")
+        XCTAssertEqual(display.solvedLabel(true), "Solved")
+        XCTAssertEqual(display.solvedLabel(false), "No")
+        XCTAssertEqual(display.ratingLabel(nil), "点击星星评分")
+        XCTAssertEqual(display.ratingLabel(5), "Perfecto")
+        XCTAssertEqual(display.ratingLabel(5, resultLabel: "Excellent"), "Excellent")
+        XCTAssertEqual(display.remarkPrompt(required: true), "Detalles（必填）")
+    }
+
+    @MainActor
+    func testCardKeepsPageLanguageAcrossUpdates() {
+        let pending = ConversationSatisfaction(status: "pending", expiresAt: 4_000_000_000,
+                                               formConfig: SatisfactionFormConfig(modalTitle: "Custom"))
+        let card = SatisfactionCardView(value: pending, strings: .zhCN)
+        XCTAssertEqual(card.accessibilityLabel, "评价本次服务")
+        card.update(ConversationSatisfaction(status: "expired"))
+        XCTAssertEqual(card.accessibilityLabel, "评价已过期")
+        card.update(ConversationSatisfaction(status: "evaluated"))
+        XCTAssertEqual(card.accessibilityLabel, "感谢您的评价！")
+        card.update(ConversationSatisfaction(status: "evaluated", formConfig: SatisfactionFormConfig(thankYouText: "Gracias")))
+        XCTAssertEqual(card.accessibilityLabel, "Gracias")
     }
 }

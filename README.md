@@ -12,6 +12,12 @@ Hermes LiveChat SDK 用于在客户 App 内接入在线客服。当前仓库提�
 
 业务会话 token 另算：客户端可选传 `bizToken`，App SDK 把它放进发消息请求体 `biz_token`；arke 再把它转成业务工具请求头 `X-Customer-Token`。不需要业务工具时可以不传。
 
+## 聊天页语言
+
+Android、iOS 和 Flutter 内置聊天页使用已有的 `locale` 参数。优先使用打开聊天页时传入的语言，其次是 `VisitorIdentity.locale`，都不可用时显示英文。支持简体中文 `zh-CN`、英文 `en` 和西班牙语 `es`。例如 `zh`、`zh_CN`、`zh-Hans` 使用简体中文，`es-MX` 使用西班牙语。
+
+建议打开聊天页和创建 `VisitorIdentity` 时传入相同的 `locale`；启用身份签名时也应在签名中使用一致的访客语言。切换 App 语言后，重新打开聊天页时传入新的值。聊天状态、操作按钮、评分引导、校验和评价卡片默认文案跟随界面语言；显式设置的聊天标题、接待方案配置的话术及评价文案、实际消息不自动翻译。
+
 ## 接入前准备
 
 后台或运营需要先提供：
